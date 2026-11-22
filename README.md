@@ -126,7 +126,7 @@ The guide is made from the board file as last saved, and the page is the only fi
 | ⇧⌘E | Export web guide |
 | ⌘O | Open a board |
 
-Drag on the 3D view to orbit, scroll to zoom, and click a part to jump to it.
+Drag on the 3D view to orbit, scroll to zoom, and click a part to jump to it. A part that is not on the board yet can be clicked by its footprint.
 
 On the Test tab the same keys step through the checks: Space, Return or Page Down records a pass and moves on, ← goes back, and → skips a check without recording anything. While a part is picked on the board, these keys only go back to the check.
 
@@ -154,7 +154,7 @@ The app reads the board's nets and works out the plan itself:
 
 For each check the 3D board shows where the red probe goes (ringed, tagged **V**) and where the black probe goes (tagged **COM**). The app picks test points first, then through-hole pins, then large pads, and avoids fine-pitch IC pins. The black probe stays on one ground point where it can.
 
-Click any part on the board to pick it. The panel then lists what each of its pads should read: the rail or point the pad is on, the expected voltage, and the result if that check is already done. **Measure Here** opens that check with the red probe moved to the pad you picked, for when the suggested pad is hard to reach. A ground pad offers **Put the Black Probe Here**. Both choices are remembered for that board design, and **Use Suggested Pad** undoes them. Click an empty part of the board, or press **Done**, to go back to the current check.
+Click any part on the board, or its pads, to pick it. The panel then lists what each of its pads should read: the rail or point the pad is on, the expected voltage, and the result if that check is already done. **Measure Here** opens that check with the red probe moved to the pad you picked, for when the suggested pad is hard to reach. A ground pad offers **Put the Black Probe Here**. Both choices are remembered for that board design, and **Use Suggested Pad** undoes them. Click an empty part of the board, or press **Done**, to go back to the current check.
 
 Type the reading and press Return. It is judged against the expected voltage ±5 % (at least ±0.1 V) and saved for that physical board. A battery, a diode drop and a clock have wider limits of their own. A failed check lists what to look at: the regulator that makes the rail, its input, the parts the rail feeds, or the resistor, diode or capacitor that sets the point.
 
@@ -220,6 +220,7 @@ The binary can render a step without opening a window, which is useful for check
 .build/release/PCBAssemblyGuide --snapshot board.kicad_pcb out.png U3 --flat   # the step for U3, flat view
 .build/release/PCBAssemblyGuide --snapshot board.kicad_pcb out.png all --list  # whole board, and print the plan
 .build/release/PCBAssemblyGuide --snapshot board.kicad_pcb out.png all --test 7 # check 7 of the test plan
+.build/release/PCBAssemblyGuide --snapshot board.kicad_pcb out.png all --pick-check # a click on every footprint picks its part
 ```
 
 The app itself takes a few options after the board file: `--tab Test` opens on that tab, `--check 7` on that check, `--select U3` with that part picked on the Test tab, and `--bench` opens the bench display as well.
@@ -232,6 +233,7 @@ The app itself takes a few options after the board file: `--tab Test` opens on t
 - IC top markings are not predicted; the app links to the datasheet instead.
 - Voice control is experimental.
 - The Mac app is developed and tested on Apple Silicon with KiCad 10 only.
+- In the web guide a part can only be clicked once it is drawn; the Mac app also takes a click on an empty footprint.
 - On Linux and Windows the guide runs in the browser; there is no native window. Notes, batches of boards, drag-to-reorder, voice control and the power-up test are Mac-only.
 - The KiCad plugin makes the web guide; it does not embed the Mac app's window in KiCad. KiCad plans to retire the plugin interface it uses, and the plugin will need porting to the newer one when that happens.
 - The Flatpak and snap KiCad packages are detected but have had little testing.

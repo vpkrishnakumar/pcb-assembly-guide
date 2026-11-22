@@ -173,6 +173,34 @@ do {
         }
         if arguments.contains("--flat") { controller.setFlat(true, animated: false) }
 
+        if arguments.contains("--pick-check") {
+            // Clicks without a mouse: the middle of every footprint must pick that part, on both sides of the
+            // board, with the parts hidden (as before they are placed) and with them drawn.
+            let view = SCNView(frame: NSRect(x: 0, y: 0, width: 1400, height: 900))
+            view.scene = controller.scene
+            view.pointOfView = controller.cameraNode
+            var misses = 0, tried = 0
+            for drawn in [false, true] {
+                controller.apply(placed: [], current: nil, upcoming: [], showAll: drawn)
+                // Drawn parts are looked at from straight above, so a tall neighbour cannot stand in the way.
+                controller.setFlat(drawn, animated: false)
+                for bottom in [false, true] {
+                    controller.fitBoard(bottom: bottom, animated: false)
+                    for part in board.components where part.isBottom == bottom {
+                        tried += 1
+                        let got = controller.pick(at: controller.viewPoint(of: part, in: view), in: view)
+                        if got == part.ref { continue }
+                        // A smaller part sitting inside this one's outline is a fair answer.
+                        if let got, let other = byRef[got], other.area < part.area { continue }
+                        misses += 1
+                        if misses <= 12 { print("  \(drawn ? "drawn" : "hidden") \(bottom ? "bottom" : "top"): \(part.ref) picked \(got ?? "nothing")") }
+                    }
+                }
+            }
+            print("pick check: \(tried - misses) of \(tried) clicks on a footprint picked its part")
+            exit(misses == 0 ? 0 : 1)
+        }
+
         let renderer = SCNRenderer(device: MTLCreateSystemDefaultDevice(), options: nil)
         renderer.scene = controller.scene
         renderer.pointOfView = controller.cameraNode

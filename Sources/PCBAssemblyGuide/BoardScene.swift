@@ -23,6 +23,8 @@ final class BoardSceneController {
     private let probePlates = [SCNNode(), SCNNode()]
     private var partNodes: [String: [SCNNode]] = [:]
     private var refOfNode: [ObjectIdentifier: String] = [:]
+    /// The parts of the board, for finding the footprint under a click.
+    private var parts: [Component] = []
     private var highlighted: [(node: SCNNode, original: SCNGeometry)] = []
     private var topY: Float = 1.6
     private var bottomY: Float = 0
@@ -135,6 +137,7 @@ final class BoardSceneController {
         partNodes = [:]
         refOfNode = [:]
         highlighted = []
+        parts = board.components
         flipped = false
         flipNode.eulerAngles = SCNVector3Zero
 
@@ -259,8 +262,9 @@ final class BoardSceneController {
         return (lo, hi)
     }
 
-    /// The reference of the part drawn at a point in a view, if any.
-    func pick(at point: CGPoint, in view: SCNView) -> String? {
+    /// The reference of the part at a point in a view, if any: the part drawn there, or else the part whose
+    /// footprint is there. The second is what makes a part clickable before it is on the board, and by its pads.
+    func pick(at point: CGPoint, in view: any SCNSceneRenderer) -> String? {
         for hit in view.hitTest(point, options: [.searchMode: NSNumber(value: SCNHitTestSearchMode.all.rawValue)]) {
             var node: SCNNode? = hit.node
             while let current = node {
@@ -268,7 +272,54 @@ final class BoardSceneController {
                 node = current.parent
             }
         }
-        return nil
+        return footprint(at: point, in: view)
+    }
+
+    /// The part whose outline or pads cover the spot on the board's surface under a point in a view.
+    /// Where footprints overlap, the smallest wins, so a part inside a connector's outline can still be reached.
+    private func footprint(at point: CGPoint, in view: any SCNSceneRenderer) -> String? {
+        // The line of sight through the point, in board millimetres.
+        let near = content.convertPosition(view.unprojectPoint(SCNVector3(point.x, point.y, 0)), from: nil)
+        let far = content.convertPosition(view.unprojectPoint(SCNVector3(point.x, point.y, 1)), from: nil)
+        let from = simd_float3(Float(near.x), Float(near.y), Float(near.z))
+        let direction = simd_float3(Float(far.x), Float(far.y), Float(far.z)) - from
+        guard abs(direction.y) > 1e-6 else { return nil }
+        // A line of sight that goes down through the board meets the top side first.
+        let bottom = direction.y > 0
+        let distance = ((bottom ? bottomY : topY) - from.y) / direction.y
+        guard distance > 0 else { return nil }
+        let spot = from + direction * distance
+        let x = Double(spot.x), y = Double(spot.z)
+
+        let margin = 0.15
+        var best: (ref: String, area: Double)?
+        for part in parts {
+            let sameSide = part.isBottom == bottom
+            // Into the footprint's own frame, undoing `Component.boardPoint`.
+            let angle = part.rotation * .pi / 180
+            let dx = x - part.x, dy = y - part.y
+            let lx = dx * cos(angle) - dy * sin(angle), ly = dx * sin(angle) + dy * cos(angle)
+            var inside = sameSide && lx >= part.minX - margin && lx <= part.maxX + margin
+                && ly >= part.minY - margin && ly <= part.maxY + margin
+            if !inside {
+                // Pads count too. A plated hole shows on both sides of the board.
+                inside = part.pads.contains { pad in
+                    (sameSide || pad.isThrough) && abs(lx - pad.x) <= pad.halfWidth + margin && abs(ly - pad.y) <= pad.halfHeight + margin
+                }
+            }
+            guard inside else { continue }
+            let area = max(part.area, 0.01)
+            if best == nil || area < best!.area { best = (part.ref, area) }
+        }
+        return best?.ref
+    }
+
+    /// Where the middle of a part's footprint appears in a view. Used to check picking without a mouse.
+    func viewPoint(of part: Component, in view: any SCNSceneRenderer) -> CGPoint {
+        let middle = part.center
+        let world = content.convertPosition(SCNVector3(middle.x, Double(part.isBottom ? bottomY : topY), middle.y), to: nil)
+        let projected = view.projectPoint(world)
+        return CGPoint(x: projected.x, y: projected.y)
     }
 
     /// Where a part's 3D shape sits, in board millimetres. Used to check models against the board file.
