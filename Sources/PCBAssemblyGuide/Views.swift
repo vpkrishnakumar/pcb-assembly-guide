@@ -72,7 +72,7 @@ struct ContentView: View {
                         ForEach(AppModel.Tab.allCases) { Text($0.rawValue).tag($0) }
                     }
                     .pickerStyle(.segmented)
-                    .help("Assemble step by step, pull the kit, change the order, or review notes")
+                    .help("Assemble step by step, pull the kit, change the order, review notes, or test the finished board")
                 }
             }
             ToolbarItemGroup {
@@ -93,6 +93,7 @@ struct ContentView: View {
                                isOn: Binding(get: { model.fillModels }, set: { model.setFillModels($0) }))
                         Divider()
                         Button("Clear Progress on This Board…") { model.confirmingReset = true }
+                        Button("Clear Test Results on This Board…") { model.confirmingTestReset = true }
                     }
                 }
                 Button("Open", systemImage: "folder") { model.openPanel() }
@@ -189,13 +190,16 @@ private struct GuideView: View {
                 .navigationSplitViewColumnWidth(min: 240, ideal: 280, max: 380)
         } detail: {
             switch model.tab {
-            case .assemble:
+            case .assemble, .test:
+                // Assembling and testing share one 3D view, so the camera carries over between them.
                 HStack(spacing: 0) {
-                    SceneContainer(controller: model.scene, isPrimary: true) { model.jump(toRef: $0) }
+                    SceneContainer(controller: model.scene, isPrimary: true) { model.pick($0) }
                     Divider()
-                    InfoPanel()
+                    if model.tab == .test { TestPanel() } else { InfoPanel() }
                 }
-                .safeAreaInset(edge: .bottom, spacing: 0) { ControlBar() }
+                .safeAreaInset(edge: .bottom, spacing: 0) {
+                    if model.tab == .test { TestBar() } else { ControlBar() }
+                }
             case .kit:
                 KitView()
             case .order:
@@ -203,6 +207,9 @@ private struct GuideView: View {
             case .issues:
                 NotesView()
             }
+        }
+        .confirmationDialog("Clear the test results for board \(model.state.unit + 1)?", isPresented: $model.confirmingTestReset) {
+            Button("Clear Test Results", role: .destructive) { model.clearTestResults() }
         }
     }
 }
@@ -245,6 +252,7 @@ struct SceneContainer: NSViewRepresentable {
             view.allowsCameraControl = true
             view.defaultCameraController.interactionMode = .orbitTurntable
             controller.view = view
+            controller.viewAttached()
         }
         return view
     }
@@ -258,6 +266,14 @@ private struct Sidebar: View {
     @EnvironmentObject private var model: AppModel
 
     var body: some View {
+        if model.tab == .test {
+            TestList()
+        } else {
+            partList
+        }
+    }
+
+    private var partList: some View {
         VStack(spacing: 0) {
             HStack {
                 Image(systemName: "magnifyingglass")
@@ -704,6 +720,361 @@ private struct ControlBar: View {
     }
 }
 
+// MARK: Test
+
+/// The power-up checks in order, grouped by the block of the circuit each one verifies.
+private struct TestList: View {
+    @EnvironmentObject private var model: AppModel
+
+    var body: some View {
+        if model.checks.isEmpty {
+            Text(model.testNote ?? "No checks for this board.")
+                .foregroundStyle(.secondary)
+                .padding(16)
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        } else {
+            ScrollViewReader { proxy in
+                List {
+                    ForEach(sections, id: \.first) { section in
+                        Section(section.title) {
+                            ForEach(section.first..<section.end, id: \.self) { index in
+                                TestRow(index: index)
+                                    .id(index)
+                            }
+                        }
+                    }
+                }
+                .listStyle(.sidebar)
+                .onChange(of: model.testIndex) { _, index in
+                    withAnimation { proxy.scrollTo(index, anchor: .center) }
+                }
+            }
+        }
+    }
+
+    /// Runs of consecutive checks that belong to the same block.
+    private var sections: [(title: String, first: Int, end: Int)] {
+        var out: [(title: String, first: Int, end: Int)] = []
+        for (index, check) in model.checks.enumerated() {
+            if let last = out.last, last.title == check.block {
+                out[out.count - 1].end = index + 1
+            } else {
+                out.append((check.block, index, index + 1))
+            }
+        }
+        return out
+    }
+}
+
+private struct TestRow: View {
+    @EnvironmentObject private var model: AppModel
+    let index: Int
+
+    var body: some View {
+        let check = model.checks[index]
+        let isCurrent = index == model.testIndex
+        let verdict = model.verdict(for: check)
+        HStack {
+            Image(systemName: isCurrent ? "arrow.right.circle.fill" : verdict == true ? "checkmark.circle.fill"
+                  : verdict == false ? "xmark.circle.fill" : "circle")
+                .foregroundStyle(isCurrent ? Color.orange : verdict == true ? Color.green : verdict == false ? Color.red : Color.secondary)
+            VStack(alignment: .leading, spacing: 1) {
+                Text(check.name)
+                    .fontWeight(isCurrent ? .semibold : .regular)
+                    .lineLimit(1)
+                Text(check.kind == .short ? "No short to ground"
+                     : model.expected(for: check).map { "Expect " + TestCheck.format($0) } ?? "Expected voltage not set")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            Spacer()
+            if let measured = model.result(for: check)?.measured {
+                Text(TestCheck.format(measured))
+                    .monospacedDigit()
+                    .foregroundStyle(verdict == false ? Color.red : Color.secondary)
+            } else if isCurrent, verdict != nil {
+                Image(systemName: verdict == true ? "checkmark" : "xmark")
+                    .foregroundStyle(verdict == true ? Color.green : Color.red)
+            }
+        }
+        .contentShape(Rectangle())
+        .onTapGesture { model.selectCheck(index) }
+        .listRowBackground(isCurrent ? Color.orange.opacity(0.18) : Color.clear)
+    }
+}
+
+/// What to measure for the current check, where to put the probes, and what it should read.
+private struct TestPanel: View {
+    @EnvironmentObject private var model: AppModel
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 10) {
+                if let check = model.currentCheck {
+                    HStack(alignment: .firstTextBaseline) {
+                        Text(check.block)
+                            .lineLimit(1)
+                        Spacer()
+                        Text("Check \(model.testIndex + 1) of \(model.checks.count)")
+                            .monospacedDigit()
+                    }
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                    Text(check.name)
+                        .font(.system(size: 22, weight: .semibold, design: .rounded))
+                        .lineLimit(2)
+                    if check.kind == .short {
+                        shortCheck(check)
+                    } else {
+                        voltageCheck(check)
+                    }
+                } else {
+                    Text("Nothing to Test")
+                        .font(.title.bold())
+                    Text(model.testNote ?? "No checks could be worked out for this board.")
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                if model.testPlan != nil {
+                    Divider()
+                    Text("A written test plan was found next to the board file.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Button("Open Test Plan") { model.openTestPlan() }
+                }
+            }
+            .padding(16)
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .frame(width: 340)
+        .background(.regularMaterial)
+    }
+
+    @ViewBuilder
+    private func shortCheck(_ check: TestCheck) -> some View {
+        let verdict = model.verdict(for: check)
+        Text("No short")
+            .font(.system(size: 46, weight: .heavy, design: .rounded))
+        Text("Power off · meter on continuity")
+            .font(.title3.weight(.medium))
+        probes(check)
+        Text("It passes if the meter stays silent, or reads more than about 10 Ω. A short beep that stops is only the capacitors charging.")
+            .font(.callout)
+            .fixedSize(horizontal: false, vertical: true)
+        if let verdict {
+            Label(verdict ? "Passed: no short" : "Failed: shorted to ground",
+                  systemImage: verdict ? "checkmark.circle.fill" : "xmark.octagon.fill")
+                .font(.headline)
+                .foregroundStyle(verdict ? Color.green : Color.red)
+        }
+        if verdict == false {
+            hints(["Do not power the board until this is found.",
+                   "Look for solder bridges on the fine-pitch parts on this rail"
+                       + (check.consumers.isEmpty ? "." : ": \(check.consumers.joined(separator: ", "))."),
+                   "Check that diodes and polarised capacitors on this rail are the right way round."])
+        }
+    }
+
+    @ViewBuilder
+    private func voltageCheck(_ check: TestCheck) -> some View {
+        let expected = model.expected(for: check)
+        let verdict = model.verdict(for: check)
+        let reading = model.result(for: check)?.measured
+        Text(expected.map(TestCheck.format) ?? "Not set")
+            .font(.system(size: 46, weight: .heavy, design: .rounded))
+            .minimumScaleFactor(0.4)
+            .lineLimit(1)
+        if let expected {
+            let limits = TestCheck.limits(for: expected)
+            Text("Pass between \(String(format: "%.2f", limits.lowerBound)) and \(TestCheck.format(limits.upperBound))")
+                .font(.title3.weight(.medium))
+        } else {
+            Text("The design does not say what this rail should read. Type it under Expected below.")
+                .font(.callout)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        if model.checks.first(where: { $0.kind == .voltage })?.id == check.id {
+            powerNotice
+        }
+        probes(check)
+
+        HStack(alignment: .firstTextBaseline) {
+            Text("Reading")
+                .font(.headline)
+            TextField("0.00", text: $model.measuredText)
+                .textFieldStyle(.roundedBorder)
+                .font(.title3.monospacedDigit())
+                .frame(width: 96)
+                .onSubmit { model.recordMeasurement() }
+            Text("V")
+                .font(.headline)
+            Button("Record") { model.recordMeasurement() }
+                .help("Save this reading and judge it against the limits (Return)")
+        }
+        if let problem = model.entryProblem {
+            Text(problem)
+                .font(.callout)
+                .foregroundStyle(.red)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        if let verdict {
+            Label((verdict ? "Passed" : "Failed") + (reading.map { ": read " + TestCheck.format($0) } ?? ""),
+                  systemImage: verdict ? "checkmark.circle.fill" : "xmark.octagon.fill")
+                .font(.headline)
+                .foregroundStyle(verdict ? Color.green : Color.red)
+        } else if let reading {
+            Label("Recorded \(TestCheck.format(reading)). Set the expected voltage to judge it.", systemImage: "questionmark.circle")
+                .font(.callout)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        if verdict == false {
+            hints(failureHints(check))
+        }
+
+        Divider()
+        ForEach(facts(check), id: \.self) { line in
+            Text(line)
+                .font(.callout)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        HStack(alignment: .firstTextBaseline) {
+            Text("Expected")
+            TextField("volts", text: $model.expectedText)
+                .textFieldStyle(.roundedBorder)
+                .frame(width: 80)
+                .onSubmit { model.setExpected() }
+            Text("V")
+            Button("Set") { model.setExpected() }
+        }
+        Text(model.isExpectedOverridden(check)
+             ? "Typed in by you. Clear the field and press Set to go back to the design's value."
+             : check.nominalSource ?? (expected == nil ? "Not known from the design." : "Same as \(TestPlanner.shortName(check.follows ?? ""))."))
+            .font(.caption)
+            .foregroundStyle(.secondary)
+            .fixedSize(horizontal: false, vertical: true)
+    }
+
+    /// Shown on the first powered check: the point where the board is switched on.
+    private var powerNotice: some View {
+        let shorted = model.checks.contains { $0.kind == .short && model.verdict(for: $0) == false }
+        let untested = model.checks.contains { $0.kind == .short && model.verdict(for: $0) == nil }
+        return Callout(color: shorted ? .red : .yellow) {
+            Label(shorted ? "A short check failed" : "Connect power now", systemImage: shorted ? "xmark.octagon.fill" : "bolt.fill")
+                .font(.headline)
+            Text(shorted ? "Do not power the board until the short is fixed."
+                 : untested ? "Some short checks are not done yet. Finish them before powering the board for the first time."
+                 : "From here on the board is powered. Use a current-limited supply if you have one.")
+                .font(.callout)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
+    private func probes(_ check: TestCheck) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Callout(color: .red) {
+                Label("Red probe: \(check.probe.label)", systemImage: "circle.fill")
+                    .font(.headline)
+                Text("\(check.probe.sideNote). Ringed in green and tagged V.")
+                    .font(.callout)
+                    .fixedSize(horizontal: false, vertical: true)
+                Button("Show It") { model.showProbePoint() }
+            }
+            Callout(color: .gray) {
+                Label("Black probe: \(check.ground.label)", systemImage: "circle")
+                    .font(.headline)
+                Text("Ground. \(check.ground.sideNote). Tagged COM.")
+                    .font(.callout)
+                    .fixedSize(horizontal: false, vertical: true)
+                Button("Show It") { model.showGroundPoint() }
+            }
+        }
+    }
+
+    private func hints(_ lines: [String]) -> some View {
+        Callout(color: .yellow) {
+            Label("What to check", systemImage: "wrench.and.screwdriver")
+                .font(.headline)
+            ForEach(lines, id: \.self) { line in
+                Text("• " + line)
+                    .font(.callout)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+    }
+
+    /// Where the rail comes from and what it feeds.
+    private func facts(_ check: TestCheck) -> [String] {
+        var lines: [String] = []
+        if let source = check.source {
+            lines.append("Made by \(source)" + (check.inputs.isEmpty ? "." : " from \(check.inputs.joined(separator: " and "))."))
+        }
+        if let follows = check.follows {
+            lines.append("Joined to \(TestPlanner.shortName(follows))"
+                         + (check.via.isEmpty ? "." : " through \(check.via.joined(separator: " and "))."))
+        }
+        if let entry = check.entry {
+            lines.append("Comes in on \(entry). It only reads this while power is connected there.")
+        }
+        if !check.consumers.isEmpty {
+            lines.append("Powers \(check.consumers.joined(separator: ", ")).")
+        }
+        return lines
+    }
+
+    private func failureHints(_ check: TestCheck) -> [String] {
+        var lines = ["Switch the power off before touching the board with an iron."]
+        if let source = check.source {
+            lines.append("Check \(source): right way round, and every pin soldered."
+                         + (check.inputs.isEmpty ? "" : " Its input, \(check.inputs.joined(separator: " and ")), should already have passed."))
+        }
+        if let follows = check.follows {
+            lines.append(check.via.isEmpty ? "Check the link to \(TestPlanner.shortName(follows))."
+                         : "Check \(check.via.joined(separator: " and ")), which join this rail to \(TestPlanner.shortName(follows)).")
+        }
+        if let entry = check.entry {
+            lines.append("Check that the supply is on and connected at \(entry).")
+        }
+        if !check.consumers.isEmpty {
+            lines.append("A part fitted the wrong way round can pull the rail down. Feel for one getting warm: \(check.consumers.joined(separator: ", ")).")
+        }
+        return lines
+    }
+}
+
+private struct TestBar: View {
+    @EnvironmentObject private var model: AppModel
+
+    var body: some View {
+        let total = model.checks.count
+        let summary = model.testSummary
+        let isShort = model.currentCheck?.kind == .short
+        HStack(spacing: 12) {
+            Button("Back", systemImage: "chevron.left") { model.previousCheck() }
+                .disabled(model.testIndex == 0)
+                .help("Go to the previous check (← or Page Up)")
+            ProgressView(value: Double(summary.passed), total: Double(max(total, 1)))
+            Text("\(summary.passed) / \(total) passed" + (summary.failed > 0 ? " · \(summary.failed) failed" : ""))
+                .monospacedDigit()
+                .foregroundStyle(summary.failed > 0 ? Color.red : Color.secondary)
+            Button("Skip", systemImage: "chevron.right") { model.nextCheck() }
+                .disabled(model.testIndex + 1 >= total)
+                .help("Go to the next check without recording a result (→)")
+            Button(isShort ? "Shorted" : "Fail", systemImage: "xmark") { model.markCheck(passed: false) }
+                .disabled(total == 0)
+                .help("Record that this check failed")
+            Button(isShort ? "No Short · Next" : "Pass · Next", systemImage: "checkmark") { model.markCheck(passed: true) }
+                .buttonStyle(.borderedProminent)
+                .disabled(total == 0)
+                .help("Record a pass and show the next check (Space, Return or Page Down)")
+        }
+        .controlSize(.large)
+        .padding(.horizontal, 16)
+        .padding(.vertical, 10)
+        .background(.bar)
+    }
+}
+
 // MARK: Kit
 
 /// A checklist of every distinct part to pull from stock before soldering starts.
@@ -880,7 +1251,35 @@ struct BenchView: View {
     var body: some View {
         ZStack(alignment: .topLeading) {
             SceneContainer(controller: model.scene, isPrimary: false)
-            if let part = model.current {
+            if model.tab == .test, let check = model.currentCheck {
+                let verdict = model.verdict(for: check)
+                VStack(alignment: .leading, spacing: 6) {
+                    Text(check.name)
+                        .font(.system(size: 40, weight: .semibold, design: .rounded))
+                        .lineLimit(1)
+                    Text(check.kind == .short ? "No short" : model.expected(for: check).map(TestCheck.format) ?? "Not set")
+                        .font(.system(size: 84, weight: .heavy, design: .rounded))
+                        .minimumScaleFactor(0.4)
+                        .lineLimit(1)
+                    Text("Red probe: \(check.probe.label)")
+                        .font(.system(size: 30, weight: .bold))
+                        .foregroundStyle(.red)
+                    Text("Black probe: \(check.ground.label)")
+                        .font(.system(size: 30, weight: .bold))
+                    if let verdict {
+                        Text(verdict ? "Passed" : "Failed")
+                            .font(.system(size: 30, weight: .bold))
+                            .foregroundStyle(verdict ? Color.green : Color.red)
+                    }
+                    Text("Check \(model.testIndex + 1) / \(model.checks.count)")
+                        .font(.title2)
+                        .foregroundStyle(.secondary)
+                }
+                .padding(20)
+                .frame(maxWidth: 560, alignment: .leading)
+                .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 16))
+                .padding(20)
+            } else if let part = model.current {
                 VStack(alignment: .leading, spacing: 6) {
                     Text(part.ref)
                         .font(.system(size: 40, weight: .semibold, design: .rounded))

@@ -16,6 +16,11 @@ final class BoardSceneController {
     private let pinDot = SCNNode()
     private let pinLabel = SCNNode()
     private let padMarks = [SCNNode(), SCNNode()]
+    /// Where the meter's black probe goes during a test.
+    private let groundDot = SCNNode()
+    private let groundLabel = SCNNode()
+    /// Dark backing behind the two probe tags, so they read on any colour of board.
+    private let probePlates = [SCNNode(), SCNNode()]
     private var partNodes: [String: [SCNNode]] = [:]
     private var refOfNode: [ObjectIdentifier: String] = [:]
     private var highlighted: [(node: SCNNode, original: SCNGeometry)] = []
@@ -74,15 +79,34 @@ final class BoardSceneController {
         pinDot.geometry?.materials = [marker(red, overlay: false)]
 
         // The tag ("K", "+", "1") floats beside the dot and always faces the camera.
-        let text = SCNText(string: "1", extrusionDepth: 0)
-        text.font = NSFont.systemFont(ofSize: 10, weight: .heavy)
-        text.flatness = 0.1
-        let labelMaterial = marker(red, overlay: true)
-        labelMaterial.isDoubleSided = true
-        text.materials = [labelMaterial]
-        pinLabel.geometry = text
-        pinLabel.constraints = [SCNBillboardConstraint()]
-        pinLabel.renderingOrder = 101
+        func tag(_ node: SCNNode, _ color: NSColor) {
+            let text = SCNText(string: "1", extrusionDepth: 0)
+            text.font = NSFont.systemFont(ofSize: 10, weight: .heavy)
+            text.flatness = 0.1
+            let labelMaterial = marker(color, overlay: true)
+            labelMaterial.isDoubleSided = true
+            text.materials = [labelMaterial]
+            node.geometry = text
+            node.constraints = [SCNBillboardConstraint()]
+            node.renderingOrder = 101
+        }
+        tag(pinLabel, red)
+
+        let white = NSColor(white: 0.97, alpha: 1)
+        groundDot.geometry = SCNSphere(radius: 0.3)
+        groundDot.geometry?.materials = [marker(white, overlay: true)]
+        groundDot.renderingOrder = 100
+        tag(groundLabel, white)
+        for (plate, label) in zip(probePlates, [pinLabel, groundLabel]) {
+            let material = marker(NSColor(white: 0.04, alpha: 0.82), overlay: true)
+            material.writesToDepthBuffer = false
+            material.isDoubleSided = true
+            plate.geometry = SCNPlane(width: 1, height: 1)
+            plate.geometry?.materials = [material]
+            plate.renderingOrder = 100
+            plate.isHidden = true
+            label.addChildNode(plate)
+        }
 
         // Outlines of the two pads a jumper link bridges.
         for node in padMarks {
@@ -175,12 +199,14 @@ final class BoardSceneController {
         center = simd_float3((lo.x + hi.x) / 2, (topY + bottomY) / 2, (lo.z + hi.z) / 2)
         boardSpan = max(hi.x - lo.x, hi.z - lo.z, 10)
         content.simdPosition = -center
-        for node in [ring, pinDot, pinLabel] + padMarks {
+        for node in markers {
             content.addChildNode(node)
             node.isHidden = true
         }
         fitBoard(bottom: false, animated: false)
     }
+
+    private var markers: [SCNNode] { [ring, pinDot, pinLabel, groundDot, groundLabel] + padMarks }
 
     private static func plainMaterial(_ color: NSColor) -> SCNMaterial {
         let material = SCNMaterial()
@@ -264,30 +290,13 @@ final class BoardSceneController {
             }
         }
 
-        for entry in highlighted { entry.node.geometry = entry.original }
-        highlighted = []
-        guard let current, let nodes = partNodes[current.ref] else {
-            for node in [ring, pinDot, pinLabel] + padMarks { node.isHidden = true }
+        groundDot.isHidden = true
+        groundLabel.isHidden = true
+        for plate in probePlates { plate.isHidden = true }
+        guard let current, let (lo, hi) = glow(current.ref) else {
+            clearGlow()
+            for node in markers { node.isHidden = true }
             return
-        }
-
-        // Geometry is shared between identical parts, so the glow goes on a private copy.
-        var lo = simd_float3(repeating: .infinity), hi = simd_float3(repeating: -.infinity)
-        for node in nodes {
-            node.enumerateHierarchy { child, _ in
-                guard let geometry = child.geometry, let copy = geometry.copy() as? SCNGeometry else { return }
-                copy.materials = geometry.materials.map { original in
-                    let material = original.copy() as! SCNMaterial
-                    material.emission.contents = NSColor(srgbRed: 1, green: 0.55, blue: 0.05, alpha: 1)
-                    material.emission.intensity = 0.55
-                    return material
-                }
-                highlighted.append((child, geometry))
-                child.geometry = copy
-            }
-            let b = bounds(of: node)
-            lo = simd_min(lo, b.0)
-            hi = simd_max(hi, b.1)
         }
 
         let side: Float = current.isBottom ? -1 : 1
@@ -341,7 +350,116 @@ final class BoardSceneController {
         }
     }
 
+    private func clearGlow() {
+        for entry in highlighted { entry.node.geometry = entry.original }
+        highlighted = []
+    }
+
+    /// Makes one part glow and returns its extent in board millimetres, or nil if the part is not drawn.
+    private func glow(_ ref: String) -> (lo: simd_float3, hi: simd_float3)? {
+        clearGlow()
+        guard let nodes = partNodes[ref] else { return nil }
+        // Geometry is shared between identical parts, so the glow goes on a private copy.
+        var lo = simd_float3(repeating: .infinity), hi = simd_float3(repeating: -.infinity)
+        for node in nodes {
+            node.enumerateHierarchy { child, _ in
+                guard let geometry = child.geometry, let copy = geometry.copy() as? SCNGeometry else { return }
+                copy.materials = geometry.materials.map { original in
+                    let material = original.copy() as! SCNMaterial
+                    material.emission.contents = NSColor(srgbRed: 1, green: 0.55, blue: 0.05, alpha: 1)
+                    material.emission.intensity = 0.55
+                    return material
+                }
+                highlighted.append((child, geometry))
+                child.geometry = copy
+            }
+            let b = bounds(of: node)
+            lo = simd_min(lo, b.0)
+            hi = simd_max(hi, b.1)
+        }
+        return (lo, hi)
+    }
+
+    // MARK: Testing
+
+    /// Shows the finished board with the pad for the meter's red probe ringed and tagged "V",
+    /// and the pad for its black probe tagged "COM".
+    func showProbes(red: ProbePoint, black: ProbePoint) {
+        for nodes in partNodes.values {
+            for node in nodes {
+                node.isHidden = false
+                node.opacity = 1
+            }
+        }
+        for node in padMarks { node.isHidden = true }
+
+        // The part that owns the pad glows, which makes a small pad much easier to find.
+        let redExtent = glow(red.ref)
+        let radius = CGFloat(red.radius) * 1.5 + 0.6
+        place(dot: pinDot, label: pinLabel, text: "V", at: red, extent: redExtent, clearance: Float(radius) + 0.3)
+        let blackExtent = partNodes[black.ref].map { nodes -> (lo: simd_float3, hi: simd_float3) in
+            var lo = simd_float3(repeating: .infinity), hi = simd_float3(repeating: -.infinity)
+            for node in nodes {
+                let b = bounds(of: node)
+                lo = simd_min(lo, b.0)
+                hi = simd_max(hi, b.1)
+            }
+            return (lo, hi)
+        }
+        place(dot: groundDot, label: groundLabel, text: "COM", at: black, extent: blackExtent, clearance: 0.8)
+
+        let side: Float = red.isBottom ? -1 : 1
+        if let torus = ring.geometry as? SCNTorus {
+            torus.ringRadius = radius
+            torus.pipeRadius = max(0.09, radius * 0.07)
+        }
+        ring.simdPosition = simd_float3(Float(red.x), (red.isBottom ? bottomY : topY) + side * 0.1, Float(red.y))
+        ring.isHidden = false
+    }
+
+    /// Puts a dot over a pad, above whatever part sits there, with its tag beside it.
+    private func place(dot: SCNNode, label: SCNNode, text: String, at point: ProbePoint,
+                       extent: (lo: simd_float3, hi: simd_float3)?, clearance: Float) {
+        guard let sphere = dot.geometry as? SCNSphere, let string = label.geometry as? SCNText else { return }
+        let side: Float = point.isBottom ? -1 : 1
+        let surface = point.isBottom ? bottomY : topY
+        let r = Float(min(max(point.radius * 0.7, 0.3), 0.6))
+        sphere.radius = CGFloat(r)
+        let top = extent.map { point.isBottom ? $0.lo.y : $0.hi.y } ?? surface
+        let at = simd_float3(Float(point.x), top + side * (r + 0.05), Float(point.y))
+        dot.simdPosition = at
+        dot.isHidden = false
+
+        string.string = text
+        let (mn, mx) = string.boundingBox
+        label.pivot = SCNMatrix4MakeTranslation((mn.x + mx.x) / 2, (mn.y + mx.y) / 2, 0)
+        let height: Float = 2
+        label.simdScale = simd_float3(repeating: height / 10)
+        if let plate = label.childNodes.first, let plane = plate.geometry as? SCNPlane {
+            plane.width = (mx.x - mn.x) + 5
+            plane.height = (mx.y - mn.y) + 4
+            plane.cornerRadius = 2.5
+            plate.position = SCNVector3((mn.x + mx.x) / 2, (mn.y + mx.y) / 2, -0.2)
+            plate.isHidden = false
+        }
+        // The tag sits away from the part's middle, so it does not cover the pad.
+        var outward = simd_float3(0, 0, -1)
+        if let extent {
+            let middle = (extent.lo + extent.hi) / 2
+            let away = simd_float3(Float(point.x) - middle.x, 0, Float(point.y) - middle.z)
+            if simd_length(away) > 0.05 { outward = simd_normalize(away) }
+        }
+        label.simdPosition = at + outward * (clearance + height * 0.9) + simd_float3(0, side * height * 0.5, 0)
+        label.isHidden = false
+    }
+
     // MARK: Camera
+
+    func focus(on point: ProbePoint, animated: Bool = true) {
+        let local = simd_float3(Float(point.x), point.isBottom ? bottomY : topY, Float(point.y)) - center
+        let target = point.isBottom ? simd_float3(-local.x, -local.y, local.z) : local
+        moveCamera(target: target, distance: 55, bottom: point.isBottom, animated: animated)
+    }
 
     func focus(on c: Component, animated: Bool = true) {
         let p = c.center
@@ -352,6 +470,14 @@ final class BoardSceneController {
 
     func fitBoard(bottom: Bool? = nil, animated: Bool = true) {
         moveCamera(target: .zero, distance: boardSpan * 1.9, bottom: bottom ?? flipped, animated: animated)
+    }
+
+    /// A new 3D view starts from the stored camera, which may be stale if the last view was orbited by hand.
+    /// Re-applying the last shot puts it where the guide last pointed.
+    func viewAttached() {
+        if let lastShot {
+            moveCamera(target: lastShot.target, distance: lastShot.distance, bottom: flipped, animated: false)
+        }
     }
 
     /// Switches between the tilted 3D view and a flat, straight-down view like the silkscreen drawing.

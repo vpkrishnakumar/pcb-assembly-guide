@@ -18,6 +18,11 @@ jobs:
           .build/release/PCBAssemblyGuide --export-web tests/fixtures/sample.kicad_pcb mac.html
           python3 cli/pcb_assembly_guide.py tests/fixtures/sample.kicad_pcb -o cli.html --no-open
           python3 tests/compare_guides.py mac.html cli.html
+      - name: Check the power-up test plan for the sample board
+        run: |
+          .build/release/PCBAssemblyGuide --tests tests/fixtures/sample.kicad_pcb | tee plan.txt
+          grep -q "1. VCC: no short" plan.txt
+          grep -q "red probe: J1 pad 1" plan.txt
       - name: Upload the app
         uses: actions/upload-artifact@v4
         with:

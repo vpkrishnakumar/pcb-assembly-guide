@@ -29,6 +29,7 @@ It reads the board file directly, so there is no BOM export, plugin or position 
 - **Marking hints.** Shows the code printed on a resistor (`471`, `4700`) and warns when a part is normally unmarked.
 - **Jumper links.** For three-pad solder jumpers with a value such as `0R (pads 2-3)`, the two pads to bridge are highlighted.
 - **Connections.** Lists the nets on each pad, so you can check a joint with a multimeter.
+- **Power-up test.** When the board is built, a Test tab works out its supply rails and regulators and walks you through checking each one with a multimeter: where the red and black probes go, what voltage to expect, and whether your reading passes. See [Testing the board](#testing-the-board).
 - **Search and click.** Find any part by reference, value or package, or click it on the 3D board to jump to it.
 - **Notes and flags.** Mark a part as out of stock, needing rework or substituted, and review them all on the Notes tab.
 - **Several boards.** Build a batch from one design. Progress and notes are kept per physical board.
@@ -119,13 +120,44 @@ The guide is made from the board file as last saved, and the page is the only fi
 | Space, Return, Page Down | Part placed, go to the next |
 | ←, Page Up | Go back one part |
 | → | Skip this part for now |
-| ⌘1 to ⌘4 | Assemble, Kit, Order, Notes |
+| ⌘1 to ⌘5 | Assemble, Kit, Order, Notes, Test |
 | ⇧⌘F | Flat view |
 | ⌘B | Bench display |
 | ⇧⌘E | Export web guide |
 | ⌘O | Open a board |
 
 Drag on the 3D view to orbit, scroll to zoom, and click a part to jump to it.
+
+On the Test tab the same keys step through the checks: Space, Return or Page Down records a pass and moves on, ← goes back, and → skips a check without recording anything.
+
+### Testing the board
+
+When the board is built, the **Test** tab (⌘5) takes you through a first power-up with a multimeter.
+
+![The Test tab: the pad for the red probe is ringed on the board, with the expected voltage and the reading](docs/screenshots/test.png)
+
+The app reads the board's nets and works out the plan itself:
+
+1. **Power off: short checks.** One for each supply rail, with the meter on continuity, so a solder bridge is found before it can do damage.
+2. **Power on: each rail's voltage,** in the order the power flows. The supply input comes first, then each regulator's output, then the rails filtered from those. When a check fails, everything upstream of it has already passed.
+
+For each check the 3D board shows where the red probe goes (ringed, tagged **V**) and where the black probe goes (tagged **COM**). The app picks test points first, then through-hole pins, then large pads, and avoids fine-pitch IC pins. The black probe stays on one ground point where it can.
+
+Type the reading and press Return. It is judged against the expected voltage ±5 % (at least ±0.1 V) and saved for that physical board. A failed check lists what to look at: the regulator that makes the rail, its input, and the parts the rail feeds.
+
+How the plan is worked out:
+
+- **Rails.** A net is a supply rail if its name says so (`+3V3`, `VCC`, `VBUS`, `AVDD`) or it feeds power pins in the schematic.
+- **Expected voltage.** It comes from the net name: `+3V3` is 3.3 V and `-2.5V` is −2.5 V. VBUS is taken as 5 V. A rail joined to another through a ferrite bead, inductor, fuse or small resistor is expected to read the same. Where the design does not say, type the value once under **Expected** and it is remembered for that board design.
+- **Regulators.** A part with a pin named like an output (`OUT`, `VOUT`), fed from a rail on a pin named like an input (`VIN`, `IN`).
+
+This is a first power-up check, not a full functional test. It covers DC supply voltages only and knows nothing about signals, clocks or references. The expected values come from names, so confirm them against your schematic. If a Markdown file with "test" in its name sits next to the board file, the tab has a button to open it.
+
+To print the plan without opening the app:
+
+```sh
+.build/release/PCBAssemblyGuide --tests board.kicad_pcb
+```
 
 ### Sharing a guide
 
@@ -135,7 +167,7 @@ Drag on the 3D view to orbit, scroll to zoom, and click a part to jump to it.
 |---|---|
 | ![The exported web guide in a desktop browser](docs/screenshots/web-guide.png) | ![The exported web guide at phone width](docs/screenshots/web-guide-phone.png) |
 
-The page has the Assemble and Kit views, search, click-to-jump, flat view and the same keys as the app. Progress is saved in that browser. Notes, batches of several boards, custom ordering and voice control are only in the Mac app.
+The page has the Assemble and Kit views, search, click-to-jump, flat view and the same keys as the app. Progress is saved in that browser. Notes, batches of several boards, custom ordering, voice control and the power-up test are only in the Mac app.
 
 The file is usually 5 to 15 MB, because the board's 3D model is inside it. The 3D view uses [three.js](https://threejs.org) (MIT), which is bundled into the page.
 
@@ -160,6 +192,7 @@ If a two-pad resistor, capacitor, inductor, ferrite, diode or LED has no 3D mode
 3. **Export.** `BoardLoader.swift` runs `kicad-cli pcb export glb` and caches the result in `~/Library/Caches/PCBAssemblyGuide`. KiCad names each node in the export after its reference, which is how the app can show and hide individual parts.
 4. **Render.** `GLB.swift` loads the export into SceneKit, and `BoardScene.swift` handles visibility, the highlight ring, the polarity marker and the camera.
 5. **Plan.** `AssemblyPlan.swift` groups and orders the parts.
+6. **Test.** `TestPlan.swift` finds the supply rails, the regulators between them and a pad to probe on each.
 
 The interface is SwiftUI (`Views.swift`) driven by one observable model (`AppModel.swift`). The app itself has no third-party dependencies. The exported web guide (`WebExport.swift`, `Resources/web/guide.html`) inlines three.js.
 
@@ -171,16 +204,20 @@ The binary can render a step without opening a window, which is useful for check
 .build/release/PCBAssemblyGuide --snapshot board.kicad_pcb out.png 12          # step 12
 .build/release/PCBAssemblyGuide --snapshot board.kicad_pcb out.png U3 --flat   # the step for U3, flat view
 .build/release/PCBAssemblyGuide --snapshot board.kicad_pcb out.png all --list  # whole board, and print the plan
+.build/release/PCBAssemblyGuide --snapshot board.kicad_pcb out.png all --test 7 # check 7 of the test plan
 ```
+
+The app itself takes a few options after the board file: `--tab Test` opens on that tab, `--check 7` on that check, and `--bench` opens the bench display as well.
 
 ## Known limitations
 
 - Polarity comes from the schematic and footprint, not from the physical part. Always confirm against the datasheet for anything expensive or unfamiliar. In particular, a TVS diode drawn with a cathode in the schematic is marked as polarised even if the fitted part is bidirectional.
 - Switches and some connectors get no orientation mark.
+- The power-up test covers supply rails only, and its expected voltages come from net names. Check them against the schematic before trusting a pass or a fail. Regulators whose pins are not named `OUT` or `VOUT`, such as some switching converters, are listed as plain rails without a source.
 - IC top markings are not predicted; the app links to the datasheet instead.
 - Voice control is experimental.
 - The Mac app is developed and tested on Apple Silicon with KiCad 10 only.
-- On Linux and Windows the guide runs in the browser; there is no native window. Notes, batches of boards, drag-to-reorder and voice control are Mac-only.
+- On Linux and Windows the guide runs in the browser; there is no native window. Notes, batches of boards, drag-to-reorder, voice control and the power-up test are Mac-only.
 - The KiCad plugin makes the web guide; it does not embed the Mac app's window in KiCad. KiCad plans to retire the plugin interface it uses, and the plugin will need porting to the newer one when that happens.
 - The Flatpak and snap KiCad packages are detected but have had little testing.
 

@@ -10,6 +10,8 @@ struct LoadError: LocalizedError {
 struct LoadedBoard {
     let url: URL
     let components: [Component]
+    /// Footprints that are only copper (test points, plated holes): never soldered, but good places to probe.
+    var bare: [Component] = []
     /// KiCad's 3D model of the board, or nil if the export was not possible.
     let model: SCNNode?
     /// The exported 3D file the model was read from, kept for the web guide.
@@ -158,7 +160,7 @@ enum ModelLibrary {
 enum BoardLoader {
     static func load(url: URL, fillModels: Bool = true) throws -> LoadedBoard {
         let data = try Data(contentsOf: url)
-        let components = KiCadBoard.components(in: data)
+        let (components, bare) = KiCadBoard.footprints(in: data)
         guard !components.isEmpty else {
             throw LoadError(message: "No components with pads were found in \(url.lastPathComponent).")
         }
@@ -187,7 +189,7 @@ enum BoardLoader {
         } catch {
             warning = "Showing simplified shapes only. " + error.localizedDescription
         }
-        return LoadedBoard(url: url, components: components, model: model, glb: exported,
+        return LoadedBoard(url: url, components: components, bare: bare, model: model, glb: exported,
                            filledModels: model == nil ? 0 : patch?.count ?? 0, warning: warning)
     }
 }

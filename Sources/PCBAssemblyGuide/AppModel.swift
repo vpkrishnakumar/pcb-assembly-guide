@@ -31,6 +31,14 @@ struct PartNote: Codable, Equatable {
     var isEmpty: Bool { flag == .none && text.isEmpty }
 }
 
+/// What was found at one test check on one physical board.
+struct TestResult: Codable, Equatable {
+    /// The voltage read, in volts.
+    var measured: Double?
+    /// A verdict given by hand. Without one, a reading is judged against the expected voltage.
+    var passed: Bool?
+}
+
 /// Everything remembered about one board design between launches.
 struct BoardState: Codable {
     /// Number of physical boards being built from this design.
@@ -45,6 +53,11 @@ struct BoardState: Codable {
     var preset = OrderPreset.smdThenTHT
     /// Group keys in the order the user arranged them, if they did.
     var customOrder: [String]?
+    // The two below are optional so that state saved before the Test tab existed still loads.
+    /// Per physical board: test results by check id.
+    var results: [[String: TestResult]]?
+    /// Expected voltages typed in by the user, by net.
+    var expected: [String: Double]?
 }
 
 /// One line of the kitting list: a distinct part to pull from stock.
@@ -80,16 +93,20 @@ final class AppModel: ObservableObject {
     }
 
     enum Tab: String, CaseIterable, Identifiable {
-        case assemble = "Assemble", kit = "Kit", order = "Order", issues = "Notes"
+        case assemble = "Assemble", kit = "Kit", order = "Order", issues = "Notes", test = "Test"
         var id: String { rawValue }
     }
 
     // View state lives here rather than in `@State`: that needs Xcode's macro plugin, which the
     // Command Line Tools alone do not ship.
     @Published private(set) var phase: Phase = .empty
-    @Published var tab = Tab.assemble
+    @Published var tab = Tab.assemble {
+        // The 3D view is shared: assembling shows progress so far, testing shows the finished board and the probes.
+        didSet { if (oldValue == .test) != (tab == .test) { refresh(focus: true) } }
+    }
     @Published var search = ""
     @Published var confirmingReset = false
+    @Published var confirmingTestReset = false
     @Published var showAll = false {
         didSet { refresh(focus: false) }
     }
@@ -113,6 +130,15 @@ final class AppModel: ObservableObject {
     /// A pause shown when one stage is finished, before the next begins.
     @Published var checkpoint: String?
     @Published private(set) var testPlan: URL?
+    /// The power-up checks worked out from the board, in the order to make them.
+    @Published private(set) var checks: [TestCheck] = []
+    @Published private(set) var testIndex = 0
+    /// Why there are no checks, when there are none.
+    @Published private(set) var testNote: String?
+    /// What is typed in the reading and expected-voltage fields of the current check.
+    @Published var measuredText = ""
+    @Published var expectedText = ""
+    @Published private(set) var entryProblem: String?
 
     let scene = BoardSceneController()
     private let voice = VoiceControl()
@@ -121,6 +147,7 @@ final class AppModel: ObservableObject {
     private var boardURL: URL?
     private var loadedBoard: LoadedBoard?
     private var benchWindow: NSWindow?
+    private var launchOptionsApplied = false
 
     init() {
         // Plain keys step the guide, so a foot pedal or presenter clicker works too. They are handled
@@ -131,9 +158,9 @@ final class AppModel: ObservableObject {
         }
         voice.onCommand = { [weak self] command in
             switch command {
-            case .next: self?.markPlaced()
-            case .back: self?.back()
-            case .skip: self?.skip()
+            case .next: self?.stepForward()
+            case .back: self?.stepBack()
+            case .skip: self?.stepSkip()
             }
         }
         voice.onFailure = { [weak self] message in
@@ -143,17 +170,30 @@ final class AppModel: ObservableObject {
     }
 
     private func handleKey(_ event: NSEvent) -> Bool {
-        guard isReady, tab == .assemble || NSApp.keyWindow === benchWindow,
+        guard isReady, tab == .assemble || tab == .test || NSApp.keyWindow === benchWindow,
               event.modifierFlags.intersection([.command, .control, .option]).isEmpty,
               let window = NSApp.keyWindow, window.attachedSheet == nil,
               !(window.firstResponder is NSTextView) else { return false }
         switch event.keyCode {
-        case 49, 36, 76, 121: markPlaced()  // Space, Return, Enter, Page Down
-        case 123, 116: back()  // Left arrow, Page Up
-        case 124: skip()  // Right arrow
+        case 49, 36, 76, 121: stepForward()  // Space, Return, Enter, Page Down
+        case 123, 116: stepBack()  // Left arrow, Page Up
+        case 124: stepSkip()  // Right arrow
         default: return false
         }
         return true
+    }
+
+    // The same keys and voice commands drive whichever of the two step-by-step tabs is showing.
+    private func stepForward() {
+        if tab == .test { markCheck(passed: true) } else { markPlaced() }
+    }
+
+    private func stepBack() {
+        if tab == .test { previousCheck() } else { back() }
+    }
+
+    private func stepSkip() {
+        if tab == .test { nextCheck() } else { skip() }
     }
 
     var placed: Set<String> { state.placed[state.unit] }
@@ -224,6 +264,11 @@ final class AppModel: ObservableObject {
 
         state = loadState()
         buildKit()
+        let tests = TestPlanner.plan(components: board.components, bare: board.bare)
+        checks = tests.checks
+        testNote = tests.note
+        testIndex = checks.firstIndex { verdict(for: $0) != true } ?? 0
+        syncTestFields()
         let directory = board.url.deletingLastPathComponent()
         testPlan = ((try? FileManager.default.contentsOfDirectory(atPath: directory.path)) ?? [])
             .first { $0.uppercased().contains("TEST") && $0.lowercased().hasSuffix(".md") }
@@ -235,9 +280,32 @@ final class AppModel: ObservableObject {
         search = ""
         // A fresh board starts on the kit list, so the right number of each part is on the bench first.
         tab = placed.isEmpty && state.kitted.count < kitRows.count ? .kit : .assemble
+        applyLaunchOptions()
         phase = .ready
         rebuildPlan(animated: false)
         scene.setFlat(flatView, animated: false)
+    }
+
+    /// `--tab Test` on the command line opens the first board on that tab, `--check 7` on that check,
+    /// and `--bench` with the bench display open.
+    private func applyLaunchOptions() {
+        guard !launchOptionsApplied else { return }
+        launchOptionsApplied = true
+        let arguments = CommandLine.arguments
+        func value(after flag: String) -> String? {
+            arguments.firstIndex(of: flag).flatMap { $0 + 1 < arguments.count ? arguments[$0 + 1] : nil }
+        }
+        if let name = value(after: "--tab"),
+           let wanted = Tab.allCases.first(where: { $0.rawValue.caseInsensitiveCompare(name) == .orderedSame }) {
+            tab = wanted
+        }
+        if let number = value(after: "--check").flatMap(Int.init), number >= 1, number <= checks.count {
+            testIndex = number - 1
+            syncTestFields()
+        }
+        if arguments.contains("--bench") {
+            DispatchQueue.main.async { [weak self] in self?.openBenchDisplay() }
+        }
     }
 
     func setFillModels(_ on: Bool) {
@@ -261,6 +329,9 @@ final class AppModel: ObservableObject {
         loaded.unitCount = max(1, loaded.unitCount)
         while loaded.placed.count < loaded.unitCount { loaded.placed.append([]) }
         while loaded.notes.count < loaded.unitCount { loaded.notes.append([:]) }
+        var results = loaded.results ?? []
+        while results.count < loaded.unitCount { results.append([:]) }
+        loaded.results = results
         loaded.unit = min(max(0, loaded.unit), loaded.unitCount - 1)
         loaded.placed = loaded.placed.map { $0.intersection(byRef.keys) }
         return loaded
@@ -341,6 +412,16 @@ final class AppModel: ObservableObject {
 
     private func refresh(focus: Bool, animated: Bool = true) {
         guard isReady else { return }
+        if tab == .test {
+            if let check = currentCheck {
+                scene.showProbes(red: check.probe, black: check.ground)
+                if focus { scene.focus(on: check.probe, animated: animated) }
+            } else {
+                scene.apply(placed: [], current: nil, upcoming: [], showAll: true)
+                if focus { scene.fitBoard(animated: animated) }
+            }
+            return
+        }
         let current = current
         // Identical parts still to come are shown faintly, so the right reel stays in hand.
         let upcoming = Set(currentGroup?.refs ?? []).subtracting(placed)
@@ -386,6 +467,8 @@ final class AppModel: ObservableObject {
         guard unit >= 0, unit < state.unitCount else { return }
         state.unit = unit
         checkpoint = nil
+        testIndex = checks.firstIndex { verdict(for: $0) != true } ?? 0
+        syncTestFields()
         rebuildPlan()
     }
 
@@ -393,6 +476,7 @@ final class AppModel: ObservableObject {
         state.unitCount += 1
         state.placed.append([])
         state.notes.append([:])
+        state.results?.append([:])
         selectUnit(state.unitCount - 1)
     }
 
@@ -402,11 +486,158 @@ final class AppModel: ObservableObject {
         state.unitCount -= 1
         state.placed.removeLast()
         state.notes.removeLast()
+        if let results = state.results, results.count > state.unitCount { state.results?.removeLast() }
         selectUnit(min(state.unit, state.unitCount - 1))
     }
 
     var canRemoveLastUnit: Bool {
         state.unitCount > 1 && state.placed[state.unitCount - 1].isEmpty && state.notes[state.unitCount - 1].isEmpty
+            && (state.results?.last?.isEmpty ?? true)
+    }
+
+    // MARK: Testing
+
+    var currentCheck: TestCheck? {
+        testIndex < checks.count ? checks[testIndex] : nil
+    }
+
+    private var unitResults: [String: TestResult] {
+        get { state.unit < (state.results?.count ?? 0) ? state.results![state.unit] : [:] }
+        set {
+            var all = state.results ?? []
+            while all.count <= state.unit { all.append([:]) }
+            all[state.unit] = newValue
+            state.results = all
+        }
+    }
+
+    func result(for check: TestCheck) -> TestResult? {
+        unitResults[check.id]
+    }
+
+    /// The voltage a check should read: what the user typed for the net, else what the design says,
+    /// else what the user typed for the rail this one is joined to.
+    func expected(for check: TestCheck) -> Double? {
+        guard check.kind == .voltage else { return nil }
+        return state.expected?[check.net] ?? check.nominal ?? check.follows.flatMap { state.expected?[$0] }
+    }
+
+    func isExpectedOverridden(_ check: TestCheck) -> Bool {
+        state.expected?[check.net] != nil
+    }
+
+    /// True for a pass, false for a fail, nil while the check is not done or cannot be judged yet.
+    func verdict(for check: TestCheck) -> Bool? {
+        guard let result = result(for: check) else { return nil }
+        if let passed = result.passed { return passed }
+        guard let measured = result.measured, let expected = expected(for: check) else { return nil }
+        return TestCheck.limits(for: expected).contains(measured)
+    }
+
+    var testSummary: (passed: Int, failed: Int) {
+        let verdicts = checks.map { verdict(for: $0) }
+        return (verdicts.filter { $0 == true }.count, verdicts.filter { $0 == false }.count)
+    }
+
+    func selectCheck(_ index: Int) {
+        guard index >= 0, index < checks.count else { return }
+        testIndex = index
+        syncTestFields()
+        refresh(focus: true)
+    }
+
+    func nextCheck() {
+        selectCheck(testIndex + 1)
+    }
+
+    func previousCheck() {
+        selectCheck(testIndex - 1)
+    }
+
+    /// Stores the typed reading for the current check and moves on if it is within limits.
+    func recordMeasurement() {
+        guard let check = currentCheck, check.kind == .voltage else { return }
+        let text = measuredText.trimmingCharacters(in: .whitespaces)
+        guard !text.isEmpty else { return }
+        guard let volts = TestCheck.parseVolts(text) else {
+            entryProblem = "“\(text)” is not a voltage. Type a number such as 3.31."
+            return
+        }
+        unitResults[check.id] = TestResult(measured: volts, passed: nil)
+        save()
+        entryProblem = nil
+        if verdict(for: check) == true { nextCheck() }
+    }
+
+    /// Passes or fails the current check by hand, keeping any reading that was typed.
+    func markCheck(passed: Bool) {
+        guard isReady, let check = currentCheck else { return }
+        let typed = check.kind == .voltage ? TestCheck.parseVolts(measuredText) : nil
+        unitResults[check.id] = TestResult(measured: typed ?? result(for: check)?.measured, passed: passed)
+        save()
+        entryProblem = nil
+        if passed { nextCheck() }
+    }
+
+    func clearResult() {
+        guard let check = currentCheck else { return }
+        unitResults[check.id] = nil
+        save()
+        syncTestFields()
+    }
+
+    func clearTestResults() {
+        unitResults = [:]
+        save()
+        selectCheck(0)
+    }
+
+    /// Sets the voltage the current rail should read from what is typed. An empty field goes back to the design's value.
+    func setExpected() {
+        guard let check = currentCheck, check.kind == .voltage else { return }
+        let text = expectedText.trimmingCharacters(in: .whitespaces)
+        var table = state.expected ?? [:]
+        if text.isEmpty {
+            table[check.net] = nil
+        } else if let volts = TestCheck.parseVolts(text) {
+            table[check.net] = volts == check.nominal ? nil : volts
+        } else {
+            entryProblem = "“\(text)” is not a voltage. Type a number such as 3.3."
+            return
+        }
+        state.expected = table
+        save()
+        entryProblem = nil
+        expectedText = expected(for: check).map(Self.plain) ?? ""
+    }
+
+    func showProbePoint() {
+        if let check = currentCheck { scene.focus(on: check.probe) }
+    }
+
+    func showGroundPoint() {
+        if let check = currentCheck { scene.focus(on: check.ground) }
+    }
+
+    /// A click on the 3D board: while testing it selects the check probed at that part, otherwise it goes to the part's step.
+    func pick(_ ref: String) {
+        guard tab == .test else { return jump(toRef: ref) }
+        let kind = currentCheck?.kind
+        if let index = checks.firstIndex(where: { $0.probe.ref == ref && $0.kind == kind })
+            ?? checks.firstIndex(where: { $0.probe.ref == ref }) {
+            selectCheck(index)
+        }
+    }
+
+    private func syncTestFields() {
+        let check = currentCheck
+        measuredText = check.flatMap { result(for: $0)?.measured }.map(Self.plain) ?? ""
+        expectedText = check.flatMap { expected(for: $0) }.map(Self.plain) ?? ""
+        entryProblem = nil
+    }
+
+    private static func plain(_ volts: Double) -> String {
+        String(format: "%g", volts)
     }
 
     // MARK: Kit

@@ -4,8 +4,10 @@ import SceneKit
 
 // Command-line modes used by the build script and for checking the 3D pipeline without a window:
 //   --icon <out.png>                                  draws the app icon
-//   --snapshot <board.kicad_pcb> <out.png> [step|all]  renders one step; add --flat, --bottom, --list, --check
+//   --snapshot <board.kicad_pcb> <out.png> [step|all]  renders one step; add --flat, --bottom, --list, --check,
+//                                                     or --test <n> for a check of the test plan (--ground looks at the black probe)
 //   --export-web <board.kicad_pcb> <out.html>          writes the guide as a single web page
+//   --tests <board.kicad_pcb>                         prints the power-up test plan
 let arguments = CommandLine.arguments
 
 func writePNG(_ image: CGImage, to path: String) throws {
@@ -89,6 +91,30 @@ do {
         exit(0)
     }
 
+    if let flag = arguments.firstIndex(of: "--tests"), arguments.count >= flag + 2 {
+        let data = try Data(contentsOf: URL(fileURLWithPath: arguments[flag + 1]))
+        let footprints = KiCadBoard.footprints(in: data)
+        let plan = TestPlanner.plan(components: footprints.assembled, bare: footprints.bare)
+        if let note = plan.note { print(note) }
+        var block = ""
+        for (index, check) in plan.checks.enumerated() {
+            if check.block != block {
+                block = check.block
+                print("\n" + block)
+            }
+            let expect = check.kind == .short ? "no short"
+                : check.nominal.map { "\(TestCheck.format($0)) (\(TestCheck.format(TestCheck.limits(for: $0).lowerBound)) to \(TestCheck.format(TestCheck.limits(for: $0).upperBound)))" }
+                    ?? "expected voltage not known"
+            print("  \(index + 1). \(check.name): \(expect)")
+            print("       red probe: \(check.probe.label) [\(check.probe.sideNote)]   black probe: \(check.ground.label) (\(TestPlanner.shortName(plan.ground)))")
+            let facts = [check.nominalSource, check.source.map { "Made by \($0)" + (check.inputs.isEmpty ? "" : " from \(check.inputs.joined(separator: ", "))") + "." },
+                         check.entry.map { "Comes in on \($0)." },
+                         check.consumers.isEmpty ? nil : "Powers \(check.consumers.joined(separator: ", "))."].compactMap { $0 }
+            if !facts.isEmpty { print("       " + facts.joined(separator: " ")) }
+        }
+        exit(0)
+    }
+
     if let flag = arguments.firstIndex(of: "--snapshot"), arguments.count >= flag + 3 {
         let board = try BoardLoader.load(url: URL(fileURLWithPath: arguments[flag + 1]),
                                          fillModels: !arguments.contains("--no-fill"))
@@ -119,7 +145,17 @@ do {
             print("largest model offset: \(worst.ref) \(worst.distance) mm")
         }
 
-        if mode == "all" {
+        if let testFlag = arguments.firstIndex(of: "--test"), arguments.count > testFlag + 1 {
+            // Renders one check of the test plan, numbered as --tests prints them.
+            let checks = TestPlanner.plan(components: board.components, bare: board.bare).checks
+            guard let number = Int(arguments[testFlag + 1]), number >= 1, number <= checks.count else {
+                throw LoadError(message: "There is no check \(arguments[testFlag + 1]); this board has \(checks.count).")
+            }
+            let check = checks[number - 1]
+            controller.showProbes(red: check.probe, black: check.ground)
+            controller.focus(on: arguments.contains("--ground") ? check.ground : check.probe, animated: false)
+            print("check \(number): \(check.name), red probe \(check.probe.label), black probe \(check.ground.label)")
+        } else if mode == "all" {
             controller.apply(placed: [], current: nil, upcoming: [], showAll: true)
             controller.fitBoard(bottom: arguments.contains("--bottom"), animated: false)
         } else {
