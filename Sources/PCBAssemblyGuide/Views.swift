@@ -748,6 +748,10 @@ private struct TestList: View {
                 .onChange(of: model.testIndex) { _, index in
                     withAnimation { proxy.scrollTo(index, anchor: .center) }
                 }
+                .onAppear {
+                    // A long plan reopens part-way down; bring the current check into view.
+                    DispatchQueue.main.async { proxy.scrollTo(model.testIndex, anchor: .center) }
+                }
             }
         }
     }
@@ -857,6 +861,12 @@ private struct TestPanel: View {
             .font(.system(size: 46, weight: .heavy, design: .rounded))
         Text("Power off · meter on continuity")
             .font(.title3.weight(.medium))
+        ForEach(check.notes, id: \.self) { line in
+            Label(line, systemImage: "exclamationmark.triangle.fill")
+                .font(.callout.weight(.medium))
+                .foregroundStyle(.orange)
+                .fixedSize(horizontal: false, vertical: true)
+        }
         probes(check)
         Text("It passes if the meter stays silent, or reads more than about 10 Ω. A short beep that stops is only the capacitors charging.")
             .font(.callout)
@@ -884,15 +894,17 @@ private struct TestPanel: View {
             .font(.system(size: 46, weight: .heavy, design: .rounded))
             .minimumScaleFactor(0.4)
             .lineLimit(1)
-        if let expected {
-            let limits = TestCheck.limits(for: expected)
+        if let limits = model.limits(for: check) {
             Text("Pass between \(String(format: "%.2f", limits.lowerBound)) and \(TestCheck.format(limits.upperBound))")
                 .font(.title3.weight(.medium))
         } else {
-            Text("The design does not say what this rail should read. Type it under Expected below.")
+            Text(check.unknownNote ?? "The design does not say what this point should read. Type it under Expected below.")
                 .font(.callout)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
+            if let datasheet = check.datasheet, let url = URL(string: datasheet) {
+                Button("Open Datasheet") { NSWorkspace.shared.open(url) }
+            }
         }
         if model.checks.first(where: { $0.kind == .voltage })?.id == check.id {
             powerNotice
@@ -924,12 +936,13 @@ private struct TestPanel: View {
                 .font(.headline)
                 .foregroundStyle(verdict ? Color.green : Color.red)
         } else if let reading {
-            Label("Recorded \(TestCheck.format(reading)). Set the expected voltage to judge it.", systemImage: "questionmark.circle")
+            Label("Recorded \(TestCheck.format(reading)). Set the expected voltage to judge it, or press Pass or Fail yourself.",
+                  systemImage: "questionmark.circle")
                 .font(.callout)
                 .fixedSize(horizontal: false, vertical: true)
         }
         if verdict == false {
-            hints(failureHints(check))
+            hints(failureHints(check, reading: reading))
         }
 
         Divider()
@@ -949,7 +962,8 @@ private struct TestPanel: View {
         }
         Text(model.isExpectedOverridden(check)
              ? "Typed in by you. Clear the field and press Set to go back to the design's value."
-             : check.nominalSource ?? (expected == nil ? "Not known from the design." : "Same as \(TestPlanner.shortName(check.follows ?? ""))."))
+             : expected == nil ? "Not known from the design."
+             : check.nominalSource ?? "Same as \(model.checkName(forNet: check.follows ?? check.terms.first?.net ?? "")).")
             .font(.caption)
             .foregroundStyle(.secondary)
             .fixedSize(horizontal: false, vertical: true)
@@ -1003,15 +1017,15 @@ private struct TestPanel: View {
         }
     }
 
-    /// Where the rail comes from and what it feeds.
+    /// Where the voltage comes from and what it feeds.
     private func facts(_ check: TestCheck) -> [String] {
         var lines: [String] = []
         if let source = check.source {
-            lines.append("Made by \(source)" + (check.inputs.isEmpty ? "." : " from \(check.inputs.joined(separator: " and "))."))
+            lines.append("Made by \(source)" + (check.inputs.isEmpty ? "." : " from \(TestPlanner.list(check.inputs))."))
         }
         if let follows = check.follows {
-            lines.append("Joined to \(TestPlanner.shortName(follows))"
-                         + (check.via.isEmpty ? "." : " through \(check.via.joined(separator: " and "))."))
+            lines.append("Joined to \(model.checkName(forNet: follows))"
+                         + (check.via.isEmpty ? "." : " through \(TestPlanner.list(check.via))."))
         }
         if let entry = check.entry {
             lines.append("Comes in on \(entry). It only reads this while power is connected there.")
@@ -1019,22 +1033,28 @@ private struct TestPanel: View {
         if !check.consumers.isEmpty {
             lines.append("Powers \(check.consumers.joined(separator: ", ")).")
         }
-        return lines
+        return lines + check.notes
     }
 
-    private func failureHints(_ check: TestCheck) -> [String] {
+    private func failureHints(_ check: TestCheck, reading: Double?) -> [String] {
         var lines = ["Switch the power off before touching the board with an iron."]
+        if let reading, let expected = model.expected(for: check), abs(expected) > 0.5, abs(reading) > 0.2,
+           (reading < 0) != (expected < 0), check.hints.isEmpty {
+            lines.append("The sign is wrong. Check that the meter's probes are the right way round.")
+        }
         if let source = check.source {
             lines.append("Check \(source): right way round, and every pin soldered."
-                         + (check.inputs.isEmpty ? "" : " Its input, \(check.inputs.joined(separator: " and ")), should already have passed."))
+                         + (check.inputs.isEmpty ? "" : " Its input, \(TestPlanner.list(check.inputs)), should already have passed."))
         }
         if let follows = check.follows {
-            lines.append(check.via.isEmpty ? "Check the link to \(TestPlanner.shortName(follows))."
-                         : "Check \(check.via.joined(separator: " and ")), which join this rail to \(TestPlanner.shortName(follows)).")
+            let name = model.checkName(forNet: follows)
+            lines.append(check.via.isEmpty ? "Check the link to \(name)."
+                         : "Check \(TestPlanner.list(check.via)), which \(check.via.count == 1 ? "joins" : "join") this point to \(name).")
         }
         if let entry = check.entry {
             lines.append("Check that the supply is on and connected at \(entry).")
         }
+        lines += check.hints
         if !check.consumers.isEmpty {
             lines.append("A part fitted the wrong way round can pull the rail down. Feel for one getting warm: \(check.consumers.joined(separator: ", ")).")
         }

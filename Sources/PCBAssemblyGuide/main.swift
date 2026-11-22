@@ -102,14 +102,19 @@ do {
                 block = check.block
                 print("\n" + block)
             }
-            let expect = check.kind == .short ? "no short"
-                : check.nominal.map { "\(TestCheck.format($0)) (\(TestCheck.format(TestCheck.limits(for: $0).lowerBound)) to \(TestCheck.format(TestCheck.limits(for: $0).upperBound)))" }
-                    ?? "expected voltage not known"
+            var expect = "no short"
+            if check.kind == .voltage {
+                expect = check.nominal.map { volts in
+                    let limits = check.limits(around: volts)
+                    return "\(TestCheck.format(volts)) (\(TestCheck.format(limits.lowerBound)) to \(TestCheck.format(limits.upperBound)))"
+                } ?? "expected voltage not known"
+            }
             print("  \(index + 1). \(check.name): \(expect)")
             print("       red probe: \(check.probe.label) [\(check.probe.sideNote)]   black probe: \(check.ground.label) (\(TestPlanner.shortName(plan.ground)))")
-            let facts = [check.nominalSource, check.source.map { "Made by \($0)" + (check.inputs.isEmpty ? "" : " from \(check.inputs.joined(separator: ", "))") + "." },
-                         check.entry.map { "Comes in on \($0)." },
-                         check.consumers.isEmpty ? nil : "Powers \(check.consumers.joined(separator: ", "))."].compactMap { $0 }
+            let made = check.source.map { "Made by \($0)" + (check.inputs.isEmpty ? "" : " from \(check.inputs.joined(separator: ", "))") + "." }
+            let facts = [check.nominalSource, made, check.entry.map { "Comes in on \($0)." },
+                         check.consumers.isEmpty ? nil : "Powers \(check.consumers.joined(separator: ", ")).",
+                         check.unknownNote].compactMap { $0 } + check.notes
             if !facts.isEmpty { print("       " + facts.joined(separator: " ")) }
         }
         exit(0)

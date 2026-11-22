@@ -131,7 +131,14 @@ final class AppModel: ObservableObject {
     @Published var checkpoint: String?
     @Published private(set) var testPlan: URL?
     /// The power-up checks worked out from the board, in the order to make them.
-    @Published private(set) var checks: [TestCheck] = []
+    @Published private(set) var checks: [TestCheck] = [] {
+        didSet {
+            voltageChecks = [:]
+            for check in checks where check.kind == .voltage { voltageChecks[check.net] = check }
+        }
+    }
+    /// The voltage check of each net, for working one check's expected voltage out from another's.
+    private var voltageChecks: [String: TestCheck] = [:]
     @Published private(set) var testIndex = 0
     /// Why there are no checks, when there are none.
     @Published private(set) var testNote: String?
@@ -515,23 +522,64 @@ final class AppModel: ObservableObject {
         unitResults[check.id]
     }
 
-    /// The voltage a check should read: what the user typed for the net, else what the design says,
-    /// else what the user typed for the rail this one is joined to.
+    /// The voltage a check should read: what the user typed for it, else what the design says. A point worked out
+    /// from other nets, such as a divider, follows what the user typed for those.
     func expected(for check: TestCheck) -> Double? {
         guard check.kind == .voltage else { return nil }
-        return state.expected?[check.net] ?? check.nominal ?? check.follows.flatMap { state.expected?[$0] }
+        return expected(for: check, typed: state.expected ?? [:], depth: 0)
+    }
+
+    private func expected(for check: TestCheck, typed: [String: Double], depth: Int) -> Double? {
+        if let volts = typed[check.net] { return volts }
+        // The same pin on another chip of the same type reads the same.
+        if let alike = check.alike,
+           let twin = checks.first(where: { $0.alike == alike && typed[$0.net] != nil }), let volts = typed[twin.net] {
+            return volts
+        }
+        if !check.terms.isEmpty, depth < 6 {
+            var sum = check.offset
+            var known = true
+            for term in check.terms {
+                guard let source = voltageChecks[term.net],
+                      let volts = expected(for: source, typed: typed, depth: depth + 1) else {
+                    known = false
+                    break
+                }
+                sum += term.weight * volts
+            }
+            if known { return (sum * 1000).rounded() / 1000 }
+        }
+        return check.nominal ?? check.follows.flatMap { typed[$0] }
+    }
+
+    /// What the Test tab calls a net: its check's name, such as "Battery", or else the net's own short name.
+    func checkName(forNet net: String) -> String {
+        voltageChecks[net]?.name ?? TestPlanner.shortName(net)
     }
 
     func isExpectedOverridden(_ check: TestCheck) -> Bool {
         state.expected?[check.net] != nil
     }
 
+    /// The readings that pass a check, or nil while nobody knows what it should read.
+    func limits(for check: TestCheck) -> ClosedRange<Double>? {
+        guard let expected = expected(for: check) else { return nil }
+        // Limits such as a battery's range belong to the design's figure, not to one the user typed.
+        return isExpectedOverridden(check) ? TestCheck.limits(for: expected) : check.limits(around: expected)
+    }
+
     /// True for a pass, false for a fail, nil while the check is not done or cannot be judged yet.
     func verdict(for check: TestCheck) -> Bool? {
         guard let result = result(for: check) else { return nil }
         if let passed = result.passed { return passed }
-        guard let measured = result.measured, let expected = expected(for: check) else { return nil }
-        return TestCheck.limits(for: expected).contains(measured)
+        guard let measured = result.measured else { return nil }
+        if let limits = limits(for: check) { return limits.contains(measured) }
+        // With nothing to compare against, no voltage at all is still a failure.
+        switch check.life {
+        case .anySign?: return abs(measured) < 0.05 ? false : nil
+        case .positive?: return measured < 0.05 ? false : nil
+        case nil: return nil
+        }
     }
 
     var testSummary: (passed: Int, failed: Int) {
@@ -597,10 +645,13 @@ final class AppModel: ObservableObject {
         guard let check = currentCheck, check.kind == .voltage else { return }
         let text = expectedText.trimmingCharacters(in: .whitespaces)
         var table = state.expected ?? [:]
+        table[check.net] = nil
         if text.isEmpty {
-            table[check.net] = nil
+            // Back to the design's value.
         } else if let volts = TestCheck.parseVolts(text) {
-            table[check.net] = volts == check.nominal ? nil : volts
+            // Typing the design's own figure is not an override.
+            let designed = expected(for: check, typed: table, depth: 0)
+            if designed.map({ abs($0 - volts) < 0.0005 }) != true { table[check.net] = volts }
         } else {
             entryProblem = "“\(text)” is not a voltage. Type a number such as 3.3."
             return

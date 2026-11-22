@@ -18,11 +18,24 @@ jobs:
           .build/release/PCBAssemblyGuide --export-web tests/fixtures/sample.kicad_pcb mac.html
           python3 cli/pcb_assembly_guide.py tests/fixtures/sample.kicad_pcb -o cli.html --no-open
           python3 tests/compare_guides.py mac.html cli.html
-      - name: Check the power-up test plan for the sample board
+      - name: Check the power-up test plan for the sample boards
         run: |
           .build/release/PCBAssemblyGuide --tests tests/fixtures/sample.kicad_pcb | tee plan.txt
           grep -q "1. VCC: no short" plan.txt
           grep -q "red probe: J1 pad 1" plan.txt
+          # A board with a battery, an enable pull-up, a feedback divider, a diode-fed chip, a reference pin and a clock.
+          .build/release/PCBAssemblyGuide --tests tests/fixtures/power.kicad_pcb | tee power.txt
+          grep -q "Battery: 3.70 V (3.00 V to 4.30 V)" power.txt
+          grep -q "red probe: J2 pad 1" power.txt
+          grep -q "VSYS: 5.00 V" power.txt
+          grep -q "U2 EN: 5.00 V" power.txt
+          grep -q "U2 FB: 1.03 V" power.txt
+          grep -q "U3 VDD: 3.00 V (2.70 V to 3.20 V)" power.txt
+          grep -q "~RESET: 3.30 V" power.txt
+          grep -q "U3 VCAP: expected voltage not known" power.txt
+          grep -q "CLK: 1.65 V (0.99 V to 2.31 V)" power.txt
+          # Bus lines with pull-ups are signals, not checks.
+          if grep -q "SDA\|SCL" power.txt; then echo "a bus line became a check"; exit 1; fi
       - name: Upload the app
         uses: actions/upload-artifact@v4
         with:
