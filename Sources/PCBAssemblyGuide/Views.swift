@@ -237,7 +237,8 @@ final class PickingSCNView: SCNView {
 struct SceneContainer: NSViewRepresentable {
     let controller: BoardSceneController
     let isPrimary: Bool
-    var onPick: (String) -> Void = { _ in }
+    /// Called with the part under a click, or nil for a click on nothing.
+    var onPick: (String?) -> Void = { _ in }
 
     func makeNSView(context: Context) -> PickingSCNView {
         let view = PickingSCNView()
@@ -246,7 +247,7 @@ struct SceneContainer: NSViewRepresentable {
         view.antialiasingMode = .multisampling4X
         view.backgroundColor = NSColor(white: 0.11, alpha: 1)
         view.onClick = { [weak view] point in
-            if let view, let ref = controller.pick(at: point, in: view) { onPick(ref) }
+            if let view { onPick(controller.pick(at: point, in: view)) }
         }
         if isPrimary {
             view.allowsCameraControl = true
@@ -814,7 +815,9 @@ private struct TestPanel: View {
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 10) {
-                if let check = model.currentCheck {
+                if let part = model.selectedPart {
+                    PartCard(part: part)
+                } else if let check = model.currentCheck {
                     HStack(alignment: .firstTextBaseline) {
                         Text(check.block)
                             .lineLimit(1)
@@ -985,23 +988,40 @@ private struct TestPanel: View {
     }
 
     private func probes(_ check: TestCheck) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
+        let red = model.probe(for: check), black = model.ground(for: check)
+        return VStack(alignment: .leading, spacing: 8) {
             Callout(color: .red) {
-                Label("Red probe: \(check.probe.label)", systemImage: "circle.fill")
+                Label("Red probe: \(red.label)", systemImage: "circle.fill")
                     .font(.headline)
-                Text("\(check.probe.sideNote). Ringed in green and tagged V.")
+                Text("\(red.sideNote). Ringed in green and tagged V.")
                     .font(.callout)
                     .fixedSize(horizontal: false, vertical: true)
-                Button("Show It") { model.showProbePoint() }
+                HStack {
+                    Button("Show It") { model.showProbePoint() }
+                    if model.isProbeMoved(check) {
+                        Button("Use Suggested Pad") { model.resetProbe() }
+                            .help("Go back to \(check.probe.label), the pad the plan suggests")
+                    }
+                }
             }
             Callout(color: .gray) {
-                Label("Black probe: \(check.ground.label)", systemImage: "circle")
+                Label("Black probe: \(black.label)", systemImage: "circle")
                     .font(.headline)
-                Text("Ground. \(check.ground.sideNote). Tagged COM.")
+                Text("Ground. \(black.sideNote). Tagged COM.")
                     .font(.callout)
                     .fixedSize(horizontal: false, vertical: true)
-                Button("Show It") { model.showGroundPoint() }
+                HStack {
+                    Button("Show It") { model.showGroundPoint() }
+                    if model.isGroundMoved {
+                        Button("Use Suggested Pad") { model.resetGround() }
+                            .help("Go back to \(check.ground.label), the pad the plan suggests")
+                    }
+                }
             }
+            Text("Click any part on the board to see what its pads should read, or to measure there instead.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
         }
     }
 
@@ -1062,6 +1082,112 @@ private struct TestPanel: View {
     }
 }
 
+/// The part clicked on the board: what each of its pads should read, and a way to measure at any of them.
+private struct PartCard: View {
+    @EnvironmentObject private var model: AppModel
+    let part: Component
+
+    var body: some View {
+        let pins = model.selectedPins
+        let listed = pins.filter { $0.role != .signal }
+        let signals = pins.count - listed.count
+        HStack(alignment: .firstTextBaseline) {
+            Text("Part picked on the board")
+                .font(.callout)
+                .foregroundStyle(.secondary)
+            Spacer()
+            Button("Done") { model.pick(nil) }
+                .keyboardShortcut(.cancelAction)
+                .help("Go back to the current check (Esc)")
+        }
+        Text("\(part.ref) · \(part.value)")
+            .font(.system(size: 22, weight: .semibold, design: .rounded))
+            .lineLimit(2)
+        Text("\(part.kindName) · \(part.isBottom ? "Bottom side" : "Top side")")
+            .font(.callout)
+            .foregroundStyle(.secondary)
+        if listed.isEmpty {
+            Text("None of this part's pads is on a supply rail or on a point the test plan checks.")
+                .font(.callout)
+                .fixedSize(horizontal: false, vertical: true)
+        } else {
+            Text("What its pads should read")
+                .font(.headline)
+                .padding(.top, 4)
+            ForEach(listed) { pin in row(pin) }
+        }
+        if signals > 0 {
+            Text(signals == 1 ? "One more net on this part carries a signal, which a multimeter cannot judge."
+                 : "\(signals) more nets on this part carry signals, which a multimeter cannot judge.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
+    @ViewBuilder
+    private func row(_ pin: PartPin) -> some View {
+        let title = pin.label + (pin.function.isEmpty ? "" : " (\(pin.function))")
+        switch pin.role {
+        case .check(let index):
+            let check = model.checks[index]
+            let verdict = model.verdict(for: check)
+            let reading = model.result(for: check)?.measured
+            Callout(color: verdict == true ? .green : verdict == false ? .red : .orange) {
+                HStack(alignment: .firstTextBaseline) {
+                    Text(title)
+                        .font(.headline)
+                    Spacer()
+                    Text(check.kind == .short ? "No short" : model.expected(for: check).map(TestCheck.format) ?? "Not set")
+                        .font(.title3.weight(.bold))
+                        .monospacedDigit()
+                }
+                Text(pin.net + " · check \(index + 1)")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                if check.kind == .voltage, let limits = model.limits(for: check) {
+                    Text("Pass between \(String(format: "%.2f", limits.lowerBound)) and \(TestCheck.format(limits.upperBound))")
+                        .font(.callout)
+                }
+                if let verdict {
+                    Label((verdict ? "Passed" : "Failed") + (reading.map { ": read " + TestCheck.format($0) } ?? ""),
+                          systemImage: verdict ? "checkmark.circle.fill" : "xmark.octagon.fill")
+                        .font(.callout.weight(.semibold))
+                        .foregroundStyle(verdict ? Color.green : Color.red)
+                } else if let reading {
+                    Text("Read \(TestCheck.format(reading)), not judged yet")
+                        .font(.callout)
+                }
+                Button(model.isProbe(pin) ? "Go to This Check" : "Measure Here") { model.measure(at: pin) }
+                    .help(model.isProbe(pin) ? "Open check \(index + 1), which is measured at this pad"
+                          : "Open check \(index + 1) with the red probe on this pad")
+            }
+        case .ground:
+            Callout(color: .gray) {
+                HStack(alignment: .firstTextBaseline) {
+                    Text(title)
+                        .font(.headline)
+                    Spacer()
+                    Text("Ground")
+                        .font(.title3.weight(.bold))
+                }
+                Text(pin.net)
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                if model.isProbe(pin) {
+                    Text("The black probe goes here.")
+                        .font(.callout)
+                } else {
+                    Button("Put the Black Probe Here") { model.useAsGround(pin) }
+                        .help("Use this pad as the ground point for every check")
+                }
+            }
+        case .signal:
+            EmptyView()
+        }
+    }
+}
+
 private struct TestBar: View {
     @EnvironmentObject private var model: AppModel
 
@@ -1080,12 +1206,13 @@ private struct TestBar: View {
             Button("Skip", systemImage: "chevron.right") { model.nextCheck() }
                 .disabled(model.testIndex + 1 >= total)
                 .help("Go to the next check without recording a result (→)")
+            // While a part is picked the check is out of sight, so it cannot be passed or failed by accident.
             Button(isShort ? "Shorted" : "Fail", systemImage: "xmark") { model.markCheck(passed: false) }
-                .disabled(total == 0)
+                .disabled(total == 0 || model.selectedRef != nil)
                 .help("Record that this check failed")
             Button(isShort ? "No Short · Next" : "Pass · Next", systemImage: "checkmark") { model.markCheck(passed: true) }
                 .buttonStyle(.borderedProminent)
-                .disabled(total == 0)
+                .disabled(total == 0 || model.selectedRef != nil)
                 .help("Record a pass and show the next check (Space, Return or Page Down)")
         }
         .controlSize(.large)
@@ -1281,10 +1408,10 @@ struct BenchView: View {
                         .font(.system(size: 84, weight: .heavy, design: .rounded))
                         .minimumScaleFactor(0.4)
                         .lineLimit(1)
-                    Text("Red probe: \(check.probe.label)")
+                    Text("Red probe: \(model.probe(for: check).label)")
                         .font(.system(size: 30, weight: .bold))
                         .foregroundStyle(.red)
-                    Text("Black probe: \(check.ground.label)")
+                    Text("Black probe: \(model.ground(for: check).label)")
                         .font(.system(size: 30, weight: .bold))
                     if let verdict {
                         Text(verdict ? "Passed" : "Failed")

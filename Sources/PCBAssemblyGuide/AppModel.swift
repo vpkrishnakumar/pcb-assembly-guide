@@ -58,6 +58,33 @@ struct BoardState: Codable {
     var results: [[String: TestResult]]?
     /// Expected voltages typed in by the user, by net.
     var expected: [String: Double]?
+    /// Where the user chose to put the red probe instead of the plan's pad, by check id, as "reference|pad".
+    var probes: [String: String]?
+    /// Where the user chose to put the black probe, as "reference|pad".
+    var groundProbe: String?
+}
+
+/// One net of the part picked on the board while testing: which pads it is on and what they should read.
+struct PartPin: Identifiable {
+    enum Role: Equatable {
+        case ground
+        /// Index of the check that covers this net.
+        case check(Int)
+        /// A net with no steady voltage to check.
+        case signal
+    }
+
+    /// The net.
+    let id: String
+    /// The pad to put a probe on.
+    let pad: Pad
+    /// "Pad 2", or "Pins 19, 21, 22 and 3 more" when the net is on several.
+    let label: String
+    /// The schematic name of the pin, if it has one worth showing.
+    let function: String
+    /// The net as the Test tab names it.
+    let net: String
+    let role: Role
 }
 
 /// One line of the kitting list: a distinct part to pull from stock.
@@ -102,7 +129,11 @@ final class AppModel: ObservableObject {
     @Published private(set) var phase: Phase = .empty
     @Published var tab = Tab.assemble {
         // The 3D view is shared: assembling shows progress so far, testing shows the finished board and the probes.
-        didSet { if (oldValue == .test) != (tab == .test) { refresh(focus: true) } }
+        didSet {
+            guard (oldValue == .test) != (tab == .test) else { return }
+            selectedRef = nil
+            refresh(focus: true)
+        }
     }
     @Published var search = ""
     @Published var confirmingReset = false
@@ -134,11 +165,26 @@ final class AppModel: ObservableObject {
     @Published private(set) var checks: [TestCheck] = [] {
         didSet {
             voltageChecks = [:]
-            for check in checks where check.kind == .voltage { voltageChecks[check.net] = check }
+            voltageIndex = [:]
+            shortIndex = [:]
+            for (index, check) in checks.enumerated() {
+                if check.kind == .voltage {
+                    voltageChecks[check.net] = check
+                    voltageIndex[check.net] = index
+                } else {
+                    for net in check.covers { shortIndex[net] = index }
+                }
+            }
         }
     }
     /// The voltage check of each net, for working one check's expected voltage out from another's.
     private var voltageChecks: [String: TestCheck] = [:]
+    private var voltageIndex: [String: Int] = [:]
+    private var shortIndex: [String: Int] = [:]
+    /// The net every voltage is measured against.
+    private var testGround = ""
+    /// The part clicked on the board while testing, shown with what each of its pads should read.
+    @Published private(set) var selectedRef: String?
     @Published private(set) var testIndex = 0
     /// Why there are no checks, when there are none.
     @Published private(set) var testNote: String?
@@ -191,16 +237,17 @@ final class AppModel: ObservableObject {
     }
 
     // The same keys and voice commands drive whichever of the two step-by-step tabs is showing.
+    // While a part is picked on the Test tab its card hides the check, so a key only puts the check back.
     private func stepForward() {
-        if tab == .test { markCheck(passed: true) } else { markPlaced() }
+        if tab == .test { if selectedRef != nil { pick(nil) } else { markCheck(passed: true) } } else { markPlaced() }
     }
 
     private func stepBack() {
-        if tab == .test { previousCheck() } else { back() }
+        if tab == .test { if selectedRef != nil { pick(nil) } else { previousCheck() } } else { back() }
     }
 
     private func stepSkip() {
-        if tab == .test { nextCheck() } else { skip() }
+        if tab == .test { if selectedRef != nil { pick(nil) } else { nextCheck() } } else { skip() }
     }
 
     var placed: Set<String> { state.placed[state.unit] }
@@ -274,6 +321,8 @@ final class AppModel: ObservableObject {
         let tests = TestPlanner.plan(components: board.components, bare: board.bare)
         checks = tests.checks
         testNote = tests.note
+        testGround = tests.ground
+        selectedRef = nil
         testIndex = checks.firstIndex { verdict(for: $0) != true } ?? 0
         syncTestFields()
         let directory = board.url.deletingLastPathComponent()
@@ -294,7 +343,7 @@ final class AppModel: ObservableObject {
     }
 
     /// `--tab Test` on the command line opens the first board on that tab, `--check 7` on that check,
-    /// and `--bench` with the bench display open.
+    /// `--select U3` with that part picked, and `--bench` with the bench display open.
     private func applyLaunchOptions() {
         guard !launchOptionsApplied else { return }
         launchOptionsApplied = true
@@ -309,6 +358,10 @@ final class AppModel: ObservableObject {
         if let number = value(after: "--check").flatMap(Int.init), number >= 1, number <= checks.count {
             testIndex = number - 1
             syncTestFields()
+        }
+        if tab == .test, let ref = value(after: "--select") {
+            pick(ref)
+            if let part = selectedPart { scene.focus(on: part, animated: false) }
         }
         if arguments.contains("--bench") {
             DispatchQueue.main.async { [weak self] in self?.openBenchDisplay() }
@@ -420,9 +473,12 @@ final class AppModel: ObservableObject {
     private func refresh(focus: Bool, animated: Bool = true) {
         guard isReady else { return }
         if tab == .test {
-            if let check = currentCheck {
-                scene.showProbes(red: check.probe, black: check.ground)
-                if focus { scene.focus(on: check.probe, animated: animated) }
+            if let part = selectedPart {
+                // The picked part is shown as it is while assembling: glowing, pads marked, pin 1 dotted.
+                scene.apply(placed: [], current: part, upcoming: [], showAll: true)
+            } else if let check = currentCheck {
+                scene.showProbes(red: probe(for: check), black: ground(for: check))
+                if focus { scene.focus(on: probe(for: check), animated: animated) }
             } else {
                 scene.apply(placed: [], current: nil, upcoming: [], showAll: true)
                 if focus { scene.fitBoard(animated: animated) }
@@ -589,6 +645,7 @@ final class AppModel: ObservableObject {
 
     func selectCheck(_ index: Int) {
         guard index >= 0, index < checks.count else { return }
+        selectedRef = nil
         testIndex = index
         syncTestFields()
         refresh(focus: true)
@@ -663,21 +720,148 @@ final class AppModel: ObservableObject {
     }
 
     func showProbePoint() {
-        if let check = currentCheck { scene.focus(on: check.probe) }
+        if let check = currentCheck { scene.focus(on: probe(for: check)) }
     }
 
     func showGroundPoint() {
-        if let check = currentCheck { scene.focus(on: check.ground) }
+        if let check = currentCheck { scene.focus(on: ground(for: check)) }
     }
 
-    /// A click on the 3D board: while testing it selects the check probed at that part, otherwise it goes to the part's step.
-    func pick(_ ref: String) {
-        guard tab == .test else { return jump(toRef: ref) }
-        let kind = currentCheck?.kind
-        if let index = checks.firstIndex(where: { $0.probe.ref == ref && $0.kind == kind })
-            ?? checks.firstIndex(where: { $0.probe.ref == ref }) {
-            selectCheck(index)
+    // MARK: Picking parts on the board
+
+    /// A click on the 3D board. While assembling it goes to the part's step. While testing it picks the part,
+    /// so the panel can show what each of its pads should read; a click on nothing puts the check back.
+    func pick(_ ref: String?) {
+        guard tab == .test else {
+            if let ref { jump(toRef: ref) }
+            return
         }
+        let wanted = ref.flatMap { byRef[$0] == nil ? nil : $0 }
+        guard wanted != selectedRef else { return }
+        selectedRef = wanted
+        refresh(focus: false)
+    }
+
+    var selectedPart: Component? {
+        selectedRef.flatMap { byRef[$0] }
+    }
+
+    /// The nets of the picked part, those with something to measure first.
+    var selectedPins: [PartPin] {
+        guard let part = selectedPart else { return [] }
+        let many = Set(part.pads.map(\.name)).count > 2
+        var order: [String] = []
+        var pads: [String: [Pad]] = [:]
+        for pad in part.pads where !pad.net.isEmpty && !TestPlanner.shortName(pad.net).hasPrefix("unconnected-(") {
+            if pads[pad.net] == nil { order.append(pad.net) }
+            if pads[pad.net]?.contains(where: { $0.name == pad.name }) != true { pads[pad.net, default: []].append(pad) }
+        }
+        let shorting = currentCheck?.kind == .short
+        let pins = order.map { net -> PartPin in
+            let on = pads[net]!
+            var names = on.prefix(3).map(\.name)
+            if on.count > 3 { names.append("\(on.count - 3) more") }
+            let label = (on.count > 1 ? (many ? "Pins " : "Pads ") : (many ? "Pin " : "Pad ")) + TestPlanner.list(names)
+            // Pin names worth showing: not the bare pad number, and each one once.
+            var functions: [String] = []
+            for pad in on {
+                let name = TestPlanner.pretty(pad.function)
+                if name.isEmpty || name == pad.name || name == "~" || name.hasPrefix("PIN") || functions.contains(name) { continue }
+                functions.append(name)
+            }
+            if functions.count > 3 { functions = Array(functions.prefix(3)) + ["…"] }
+            var role = PartPin.Role.signal
+            if net == testGround {
+                role = .ground
+            } else if let index = (shorting ? shortIndex[net] : nil) ?? voltageIndex[net] ?? shortIndex[net] {
+                role = .check(index)
+            }
+            return PartPin(id: net, pad: on[0], label: label, function: functions.joined(separator: ", "),
+                           net: role == .ground ? TestPlanner.shortName(net) : checkName(forNet: net), role: role)
+        }
+        func rank(_ pin: PartPin) -> Int {
+            switch pin.role {
+            case .check: return 0
+            case .ground: return 1
+            case .signal: return 2
+            }
+        }
+        return pins.enumerated().sorted { (rank($0.element), $0.offset) < (rank($1.element), $1.offset) }.map(\.element)
+    }
+
+    /// The pad for the red probe: the one the user chose on the board, else the plan's.
+    func probe(for check: TestCheck) -> ProbePoint {
+        chosenPoint(state.probes?[check.id], on: check.covers) ?? check.probe
+    }
+
+    /// The pad for the black probe: the one the user chose on the board, else the plan's.
+    func ground(for check: TestCheck) -> ProbePoint {
+        chosenPoint(state.groundProbe, on: [testGround]) ?? check.ground
+    }
+
+    func isProbeMoved(_ check: TestCheck) -> Bool {
+        chosenPoint(state.probes?[check.id], on: check.covers) != nil
+    }
+
+    var isGroundMoved: Bool {
+        chosenPoint(state.groundProbe, on: [testGround]) != nil
+    }
+
+    /// Reads a saved "reference|pad". It only counts while that pad is still on one of `nets`.
+    private func chosenPoint(_ key: String?, on nets: [String]) -> ProbePoint? {
+        guard let key, let bar = key.firstIndex(of: "|"), let part = byRef[String(key[..<bar])],
+              let pad = part.pads.first(where: { $0.name == key[key.index(after: bar)...] }), nets.contains(pad.net) else { return nil }
+        return TestPlanner.probePoint(part: part, pad: pad, bare: false)
+    }
+
+    /// Whether a pad of the picked part is where its check's probe already goes.
+    func isProbe(_ pin: PartPin) -> Bool {
+        guard let part = selectedPart else { return false }
+        switch pin.role {
+        case .check(let index):
+            let point = probe(for: checks[index])
+            return point.ref == part.ref && point.pad == pin.pad.name
+        case .ground:
+            guard let check = currentCheck ?? checks.first else { return false }
+            let point = ground(for: check)
+            return point.ref == part.ref && point.pad == pin.pad.name
+        case .signal:
+            return false
+        }
+    }
+
+    /// Goes to the check for a pad of the picked part, with the red probe moved to that pad.
+    func measure(at pin: PartPin) {
+        guard let part = selectedPart, case .check(let index) = pin.role else { return }
+        let check = checks[index]
+        var table = state.probes ?? [:]
+        let isPlanned = check.probe.ref == part.ref && check.probe.pad == pin.pad.name
+        table[check.id] = isPlanned ? nil : "\(part.ref)|\(pin.pad.name)"
+        state.probes = table
+        save()
+        selectCheck(index)
+    }
+
+    /// Makes a ground pad of the picked part the place for the black probe, for every check.
+    func useAsGround(_ pin: PartPin) {
+        guard let part = selectedPart, pin.role == .ground else { return }
+        state.groundProbe = "\(part.ref)|\(pin.pad.name)"
+        save()
+        pick(nil)
+    }
+
+    /// Puts the current check's red probe back on the pad the plan suggests.
+    func resetProbe() {
+        guard let check = currentCheck else { return }
+        state.probes?[check.id] = nil
+        save()
+        refresh(focus: true)
+    }
+
+    func resetGround() {
+        state.groundProbe = nil
+        save()
+        refresh(focus: false)
     }
 
     private func syncTestFields() {

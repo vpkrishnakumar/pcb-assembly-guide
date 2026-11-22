@@ -75,6 +75,8 @@ struct TestCheck: Identifiable, Equatable {
     var entry: String?
     /// ICs powered from this rail.
     var consumers: [String] = []
+    /// Every net this check speaks for: the one it measures, and for a short check the rails joined to it.
+    var covers: [String] = []
     /// Where the expected voltage is worked out from other nets: `offset` plus each net's voltage times its weight.
     /// Kept so the figure follows when the user types a different voltage for one of those nets.
     var terms: [Term] = []
@@ -891,20 +893,7 @@ enum TestPlanner {
 
         // Where to put the probes.
         func point(_ site: Site) -> ProbePoint {
-            let at = site.part.boardPoint(site.pad.x, site.pad.y)
-            let distinctPads = Set(site.part.pads.map(\.name)).count
-            var label = site.part.ref
-            if !(site.bare && distinctPads == 1) {
-                label += distinctPads > 2 ? " pin \(site.pad.name)" : " pad \(site.pad.name)"
-                let function = pretty(site.pad.function)
-                if !function.isEmpty, function != "~", function != site.pad.name, !function.hasPrefix("PIN") {
-                    label += " (\(function))"
-                }
-                if site.bare, !["JP", "SB", "H", "MH"].contains(site.part.prefix) { label += " (not fitted)" }
-            }
-            return ProbePoint(ref: site.part.ref, pad: site.pad.name, label: label, x: at.x, y: at.y,
-                              radius: max(site.pad.halfWidth, site.pad.halfHeight), isBottom: site.part.isBottom,
-                              isThrough: site.pad.isThrough, isBare: site.bare)
+            probePoint(part: site.part, pad: site.pad, bare: site.bare)
         }
         /// Easier to touch and harder to slip off scores higher: test points, then holes, then big pads, then IC pins.
         func score(_ site: Site) -> Double {
@@ -982,6 +971,7 @@ enum TestPlanner {
                 block: "Power off · check for shorts", probe: probe, ground: groundPoint(bottom: probe.isBottom),
                 consumers: consumers(of: set, sites: sites, except: nil))
             if set.contains(where: { batteries[$0] != nil }) { check.notes = ["Unplug the battery for this check."] }
+            check.covers = set
             checks.append(check)
         }
 
@@ -1003,6 +993,7 @@ enum TestPlanner {
                 check.unknownNote = node.unknownNote
                 check.alike = node.alike
                 check.datasheet = sheet(node.owner)
+                check.covers = [node.net]
                 checks.append(check)
                 continue
             }
@@ -1020,6 +1011,7 @@ enum TestPlanner {
                 consumers: consumers(of: [rail], sites: sites, except: maker?.part.ref))
             if let known = borrowed[rail] { check.terms = [TestCheck.Term(net: known, weight: 1)] }
             check.spread = spreads[rail]
+            check.covers = [rail]
             check.datasheet = sheet(maker?.part)
             if let chip = batteries[rail] {
                 check.notes = ["This is the battery's positive side. \(chip.ref) (\(chip.value)) runs from it."]
@@ -1031,6 +1023,24 @@ enum TestPlanner {
             checks.append(check)
         }
         return TestPlan(checks: checks, ground: ground, note: nil)
+    }
+
+    /// One pad of a part as a place to put a probe. `bare` says nothing is soldered there.
+    static func probePoint(part: Component, pad: Pad, bare: Bool) -> ProbePoint {
+        let at = part.boardPoint(pad.x, pad.y)
+        let distinctPads = Set(part.pads.map(\.name)).count
+        var label = part.ref
+        if !(bare && distinctPads == 1) {
+            label += distinctPads > 2 ? " pin \(pad.name)" : " pad \(pad.name)"
+            let function = pretty(pad.function)
+            if !function.isEmpty, function != "~", function != pad.name, !function.hasPrefix("PIN") {
+                label += " (\(function))"
+            }
+            if bare, !["JP", "SB", "H", "MH"].contains(part.prefix) { label += " (not fitted)" }
+        }
+        return ProbePoint(ref: part.ref, pad: pad.name, label: label, x: at.x, y: at.y,
+                          radius: max(pad.halfWidth, pad.halfHeight), isBottom: part.isBottom,
+                          isThrough: pad.isThrough, isBare: bare)
     }
 
     // MARK: Parts

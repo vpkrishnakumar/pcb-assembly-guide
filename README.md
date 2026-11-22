@@ -29,7 +29,7 @@ It reads the board file directly, so there is no BOM export, plugin or position 
 - **Marking hints.** Shows the code printed on a resistor (`471`, `4700`) and warns when a part is normally unmarked.
 - **Jumper links.** For three-pad solder jumpers with a value such as `0R (pads 2-3)`, the two pads to bridge are highlighted.
 - **Connections.** Lists the nets on each pad, so you can check a joint with a multimeter.
-- **Power-up test.** When the board is built, a Test tab works out a test plan from the board and walks you through it with a multimeter, one block at a time: the supply rails, then each chip's input, enable, feedback, reference and clock points. It shows where the red and black probes go, what voltage to expect, and whether your reading passes. See [Testing the board](#testing-the-board).
+- **Power-up test.** When the board is built, a Test tab works out a test plan from the board and walks you through it with a multimeter, one block at a time: the supply rails, then each chip's input, enable, feedback, reference and clock points. It shows where the red and black probes go, what voltage to expect, and whether your reading passes. Click any part to see what its pads should read. See [Testing the board](#testing-the-board).
 - **Search and click.** Find any part by reference, value or package, or click it on the 3D board to jump to it.
 - **Notes and flags.** Mark a part as out of stock, needing rework or substituted, and review them all on the Notes tab.
 - **Several boards.** Build a batch from one design. Progress and notes are kept per physical board.
@@ -128,7 +128,7 @@ The guide is made from the board file as last saved, and the page is the only fi
 
 Drag on the 3D view to orbit, scroll to zoom, and click a part to jump to it.
 
-On the Test tab the same keys step through the checks: Space, Return or Page Down records a pass and moves on, ← goes back, and → skips a check without recording anything.
+On the Test tab the same keys step through the checks: Space, Return or Page Down records a pass and moves on, ← goes back, and → skips a check without recording anything. While a part is picked on the board, these keys only go back to the check.
 
 ### Testing the board
 
@@ -153,6 +153,8 @@ The app reads the board's nets and works out the plan itself:
 | A clock oscillator's output | `OUT` of a four-pad oscillator | About half its supply, because a meter set to DC averages the square wave |
 
 For each check the 3D board shows where the red probe goes (ringed, tagged **V**) and where the black probe goes (tagged **COM**). The app picks test points first, then through-hole pins, then large pads, and avoids fine-pitch IC pins. The black probe stays on one ground point where it can.
+
+Click any part on the board to pick it. The panel then lists what each of its pads should read: the rail or point the pad is on, the expected voltage, and the result if that check is already done. **Measure Here** opens that check with the red probe moved to the pad you picked, for when the suggested pad is hard to reach. A ground pad offers **Put the Black Probe Here**. Both choices are remembered for that board design, and **Use Suggested Pad** undoes them. Click an empty part of the board, or press **Done**, to go back to the current check.
 
 Type the reading and press Return. It is judged against the expected voltage ±5 % (at least ±0.1 V) and saved for that physical board. A battery, a diode drop and a clock have wider limits of their own. A failed check lists what to look at: the regulator that makes the rail, its input, the parts the rail feeds, or the resistor, diode or capacitor that sets the point.
 
@@ -220,7 +222,7 @@ The binary can render a step without opening a window, which is useful for check
 .build/release/PCBAssemblyGuide --snapshot board.kicad_pcb out.png all --test 7 # check 7 of the test plan
 ```
 
-The app itself takes a few options after the board file: `--tab Test` opens on that tab, `--check 7` on that check, and `--bench` opens the bench display as well.
+The app itself takes a few options after the board file: `--tab Test` opens on that tab, `--check 7` on that check, `--select U3` with that part picked on the Test tab, and `--bench` opens the bench display as well.
 
 ## Known limitations
 
