@@ -101,15 +101,20 @@ struct KitRow: Identifiable {
 
     /// One line per distinct value and footprint, grouped by kind of part.
     static func rows(for components: [Component]) -> [KitRow] {
-        Dictionary(grouping: components) { $0.value + "|" + $0.footprint }.map { key, members in
-            KitRow(id: key, kind: members[0].kindName, value: members[0].value, sizeLabel: members[0].sizeLabel,
-                   footprint: members[0].footprint,
-                   refs: members.map(\.ref).sorted { $0.compare($1, options: .numeric) == .orderedAscending })
-        }.sorted {
-            if $0.kind != $1.kind { return $0.kind < $1.kind }
-            let order = $0.value.compare($1.value, options: .numeric)
-            return order != .orderedSame ? order == .orderedAscending : $0.footprint < $1.footprint
+        // Written as separate typed steps: as one chained expression, older Swift compilers give up type-checking it.
+        let buckets: [String: [Component]] = Dictionary(grouping: components) { $0.value + "|" + $0.footprint }
+        var rows: [KitRow] = []
+        for (key, members) in buckets {
+            let refs: [String] = members.map(\.ref).sorted { $0.compare($1, options: .numeric) == .orderedAscending }
+            rows.append(KitRow(id: key, kind: members[0].kindName, value: members[0].value, sizeLabel: members[0].sizeLabel,
+                               footprint: members[0].footprint, refs: refs))
         }
+        rows.sort { (a: KitRow, b: KitRow) -> Bool in
+            if a.kind != b.kind { return a.kind < b.kind }
+            let order: ComparisonResult = a.value.compare(b.value, options: .numeric)
+            return order != .orderedSame ? order == .orderedAscending : a.footprint < b.footprint
+        }
+        return rows
     }
 }
 
