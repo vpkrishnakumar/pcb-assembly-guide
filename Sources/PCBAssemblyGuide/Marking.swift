@@ -19,7 +19,8 @@ enum Marking {
         case "L", "FB":
             return nil
         default:
-            return part.padCount > 2 || part.polarity != nil
+            // A two-pin connector has a pin 1 but no top marking to read.
+            return part.padCount > 2 || (part.polarity != nil && part.polarity?.kind != .connector)
                 ? "The top marking is often a short code, not the part number. Check the datasheet." : nil
         }
     }

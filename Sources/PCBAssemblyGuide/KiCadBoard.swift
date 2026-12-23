@@ -69,12 +69,15 @@ struct Component: Identifiable {
     var isReversible: Bool { polarity == nil && padCount == 2 }
 
     var reversibleNote: String {
-        Self.isBidirectionalTVS(value) ? "Bidirectional TVS: fits either way round" : "Not polarised: fits either way round"
+        Self.isBidirectionalTVS(value) || Self.isBidirectionalTVS(partNumber ?? "")
+            ? "Bidirectional TVS: fits either way round" : "Not polarised: fits either way round"
     }
 
-    /// TVS part numbers such as SMBJ6.0CA: the "CA" suffix means bidirectional, so orientation is free.
+    /// TVS part numbers that say the part is bidirectional, so orientation is free: the "CA" suffix of
+    /// SMBJ6.0CA, or the "B" after the channel count in Nexperia's PESD5V0S1BL (a "U" there is unidirectional).
     static func isBidirectionalTVS(_ value: String) -> Bool {
-        value.range(of: #"^(SM[A-D]J|SMF|P[46]KE|1\.5KE)[0-9.]+CA"#, options: [.regularExpression, .caseInsensitive]) != nil
+        value.range(of: #"^((SM[A-D]J|SMF|P[46]KE|1\.5KE)[0-9.]+CA|PESD[0-9]+V[0-9]*[A-Z][0-9]+B)"#,
+                    options: [.regularExpression, .caseInsensitive]) != nil
     }
 
     var kindName: String {
@@ -349,17 +352,21 @@ enum KiCadBoard {
             }
         }
 
+        func property(_ keys: [String]) -> String? {
+            keys.lazy.compactMap { properties[$0] }.first { !$0.isEmpty && $0 != "~" }
+        }
+        // "MANUFACTURER PART NUMBER 1" is what boards imported from Altium carry.
+        let partNumber = property(["MPN", "MP", "MANUFACTURER PART NUMBER", "MANUFACTURER_PART_NUMBER",
+                                   "MANUFACTURER PART NUMBER 1", "SNAPEDA_PN", "LCSC"])
+
         let prefix = String(ref.prefix { $0.isLetter }).uppercased()
-        let mark = jumper == nil ? polarityMark(prefix: prefix, footprint: footprint, value: value, pads: pads) : nil
+        let mark = jumper == nil
+            ? polarityMark(prefix: prefix, footprint: footprint, value: value, partNumber: partNumber, pads: pads) : nil
         let a = rot * .pi / 180
         let polarity = mark.map {
             Polarity(kind: $0.kind, x: x + $0.pad.x * cos(a) + $0.pad.y * sin(a),
                      y: y - $0.pad.x * sin(a) + $0.pad.y * cos(a),
                      localX: $0.pad.x, localY: $0.pad.y, padName: $0.pad.name, confirmed: $0.confirmed)
-        }
-
-        func property(_ keys: [String]) -> String? {
-            keys.lazy.compactMap { properties[$0] }.first { !$0.isEmpty && $0 != "~" }
         }
 
         let part = Component(
@@ -371,7 +378,7 @@ enum KiCadBoard {
             minX: body.minX, minY: body.minY, maxX: body.maxX, maxY: body.maxY,
             reach: reach, polarity: polarity, jumper: jumper,
             datasheet: property(["DATASHEET"]),
-            partNumber: property(["MPN", "MP", "MANUFACTURER PART NUMBER", "MANUFACTURER_PART_NUMBER", "SNAPEDA_PN", "LCSC"]),
+            partNumber: partNumber,
             hasModel: hasModel, sourceEnd: end
         )
         return (part, fitted)
@@ -379,14 +386,14 @@ enum KiCadBoard {
 
     /// Works out which pad fixes the orientation.
     private static func polarityMark(
-        prefix: String, footprint: String, value: String, pads: [Pad]
+        prefix: String, footprint: String, value: String, partNumber: String?, pads: [Pad]
     ) -> (kind: Polarity.Kind, pad: Pad, confirmed: Bool)? {
         let padNames = Set(pads.map(\.name))
         let first = pads.first { $0.name == "1" || $0.name == "A1" }
         let isLED = prefix == "LED" || footprint.uppercased().contains("LED") || value.uppercased().contains("LED")
 
         if padNames.count == 2 {
-            if Component.isBidirectionalTVS(value) { return nil }
+            if Component.isBidirectionalTVS(value) || Component.isBidirectionalTVS(partNumber ?? "") { return nil }
             // Schematic pin names are the reliable source for two-terminal parts.
             if let k = pads.first(where: { ["K", "CATHODE", "KATHODE", "CATH"].contains($0.function) }) {
                 return (isLED ? .led : .diode, k, true)
@@ -399,6 +406,8 @@ enum KiCadBoard {
                 return (.positive, plus, true)
             }
             guard let first else { return nil }
+            // A two-pin connector is keyed: turned round, it swaps the two wires of whatever plugs into it.
+            if ["J", "P", "CN"].contains(prefix) { return (.connector, first, true) }
             if prefix == "D" || prefix == "LED" { return (isLED ? .led : .diode, first, false) }
             let f = footprint.lowercased()
             if prefix == "C", footprint.hasPrefix("CP_") || f.contains("elec") || f.contains("tant") {

@@ -80,6 +80,29 @@ class BoardTests(unittest.TestCase):
         self.assertNotIn("ds", self.data["parts"]["R1"])
 
 
+class PolarityTests(unittest.TestCase):
+    @staticmethod
+    def pads(*functions):
+        return [guide.Pad(str(i + 1), i * 2.5, 0, 0.5, 0.5, "N%d" % i, f) for i, f in enumerate(functions)]
+
+    def test_two_pin_connector_gets_pin_one(self):
+        # A keyed two-pin housing swaps the wires of its plug when it is turned round.
+        kind, pad, _ = guide.polarity_mark("J", "JST_XH_B2B-XH-A_1x02_P2.50mm_Vertical", "Conn_01x02", None,
+                                           self.pads("", ""))
+        self.assertEqual((kind, pad.name), ("connector", "1"))
+        self.assertIsNone(guide.polarity_mark("R", "R_0402_1005Metric", "10k", None, self.pads("", "")))
+
+    def test_bidirectional_tvs_is_told_from_the_value_or_the_part_number(self):
+        pads = self.pads("A", "K")
+        self.assertIsNone(guide.polarity_mark("D", "SOD882", "PESD5V0S1BL", None, pads))
+        self.assertIsNone(guide.polarity_mark("D", "SOD882", "TVS", "PESD5V0H1BLG-QZ", pads))
+        self.assertIsNone(guide.polarity_mark("D", "D_SMB", "SMBJ6.0CA", None, pads))
+        # "U" in the same place is the unidirectional part, and a bare "TVS" says nothing either way.
+        self.assertEqual(guide.polarity_mark("D", "SOD882", "PESD5V0S1UL", None, pads)[0], "diode")
+        self.assertEqual(guide.polarity_mark("D", "SOD882", "PESD12VS1UB", None, pads)[0], "diode")
+        self.assertEqual(guide.polarity_mark("D", "SOD882", "TVS", None, pads)[0], "diode")
+
+
 class MarkingTests(unittest.TestCase):
     def test_ohms(self):
         cases = {"10k": 10000, "4k7": 4700, "100R": 100, "2.2M": 2.2e6, "0R (pads 1-2)": 0, "470": 470, "R47": 0.47}

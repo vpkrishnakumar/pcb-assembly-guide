@@ -189,7 +189,7 @@ _PACKAGE = re.compile(
     r"|[LT]?QFP-?[0-9]+|[A-Z]?QFN-?[0-9]+|DFN-?[0-9]+|WSON(-[0-9]+)?(?!x)|BGA-?[0-9]+|TO-?[0-9]+|DO-?[0-9]+[A-Z]*"
     r"|SM[ABC](?![A-Z]))"
 )
-_BIDIRECTIONAL_TVS = re.compile(r"^(SM[A-D]J|SMF|P[46]KE|1\.5KE)[0-9.]+CA", re.I)
+_BIDIRECTIONAL_TVS = re.compile(r"^((SM[A-D]J|SMF|P[46]KE|1\.5KE)[0-9.]+CA|PESD[0-9]+V[0-9]*[A-Z][0-9]+B)", re.I)
 _JUMPER = re.compile(r"(?i)pads?\s*[A-Za-z0-9]+\s*-\s*[A-Za-z0-9]+")
 KIND_NAMES = {
     "RN": "Resistor array", "C": "Capacitor", "L": "Inductor", "FB": "Ferrite bead", "LED": "LED", "U": "IC",
@@ -199,8 +199,9 @@ KIND_NAMES = {
 
 
 def is_bidirectional_tvs(value):
-    """TVS part numbers such as SMBJ6.0CA: the "CA" suffix means bidirectional, so orientation is free."""
-    return bool(_BIDIRECTIONAL_TVS.search(value))
+    """TVS part numbers that say the part is bidirectional, so orientation is free: the "CA" suffix of
+    SMBJ6.0CA, or the "B" after the channel count in Nexperia's PESD5V0S1BL (a "U" there is unidirectional)."""
+    return bool(_BIDIRECTIONAL_TVS.search(value or ""))
 
 
 def ref_prefix(ref):
@@ -253,7 +254,8 @@ class Component:
 
     @property
     def reversible_note(self):
-        return ("Bidirectional TVS: fits either way round" if is_bidirectional_tvs(self.value)
+        return ("Bidirectional TVS: fits either way round"
+                if is_bidirectional_tvs(self.value) or is_bidirectional_tvs(self.part_number)
                 else "Not polarised: fits either way round")
 
     @property
@@ -291,14 +293,14 @@ class Component:
         return out
 
 
-def polarity_mark(prefix, footprint, value, pads):
+def polarity_mark(prefix, footprint, value, part_number, pads):
     """Works out which pad fixes the orientation. Returns (kind, pad, confirmed) or None."""
     pad_names = {pad.name for pad in pads}
     first = next((pad for pad in pads if pad.name in ("1", "A1")), None)
     is_led = prefix == "LED" or "LED" in footprint.upper() or "LED" in value.upper()
 
     if len(pad_names) == 2:
-        if is_bidirectional_tvs(value):
+        if is_bidirectional_tvs(value) or is_bidirectional_tvs(part_number):
             return None
         # Schematic pin names are the reliable source for two-terminal parts.
         cathode = next((pad for pad in pads if pad.function in ("K", "CATHODE", "KATHODE", "CATH")), None)
@@ -314,6 +316,9 @@ def polarity_mark(prefix, footprint, value, pads):
                 return ("positive", plus, True)
         if first is None:
             return None
+        # A two-pin connector is keyed: turned round, it swaps the two wires of whatever plugs into it.
+        if prefix in ("J", "P", "CN"):
+            return ("connector", first, True)
         if prefix in ("D", "LED"):
             return ("led" if is_led else "diode", first, False)
         lower = footprint.lower()
@@ -482,8 +487,19 @@ def component_from(fp, end):
             for py in (reach_box.min_y, reach_box.max_y):
                 reach = max(reach, math.hypot(px - cx, py - cy))
 
+    def prop(keys):
+        for key in keys:
+            found = properties.get(key)
+            if found is not None and found != "" and found != "~":
+                return found
+        return None
+
+    # "MANUFACTURER PART NUMBER 1" is what boards imported from Altium carry.
+    part_number = prop(["MPN", "MP", "MANUFACTURER PART NUMBER", "MANUFACTURER_PART_NUMBER",
+                        "MANUFACTURER PART NUMBER 1", "SNAPEDA_PN", "LCSC"])
+
     prefix = ref_prefix(ref)
-    mark = polarity_mark(prefix, footprint, value, pads) if jumper is None else None
+    mark = polarity_mark(prefix, footprint, value, part_number, pads) if jumper is None else None
     polarity = None
     if mark:
         kind, pad, confirmed = mark
@@ -494,13 +510,6 @@ def component_from(fp, end):
             "y": y - pad.x * math.sin(a) + pad.y * math.cos(a),
         }
 
-    def prop(keys):
-        for key in keys:
-            found = properties.get(key)
-            if found is not None and found != "" and found != "~":
-                return found
-        return None
-
     c = Component()
     c.ref, c.value, c.footprint = ref, value, footprint
     c.is_bottom = layer.startswith("B.")
@@ -510,6 +519,7 @@ def component_from(fp, end):
     c.min_x, c.min_y, c.max_x, c.max_y = body.min_x, body.min_y, body.max_x, body.max_y
     c.reach, c.polarity, c.jumper = reach, polarity, jumper
     c.datasheet = prop(["DATASHEET"])
+    c.part_number = part_number
     c.has_model, c.source_end = has_model, end
     return c
 
@@ -692,7 +702,8 @@ def marking_hint(c):
         return "Ceramic capacitors are unmarked. Keep them in their labelled strip." if c.polarity is None else None
     if prefix in ("L", "FB"):
         return None
-    if c.pad_count > 2 or c.polarity is not None:
+    # A two-pin connector has a pin 1 but no top marking to read.
+    if c.pad_count > 2 or (c.polarity is not None and c.polarity["kind"] != "connector"):
         return "The top marking is often a short code, not the part number. Check the datasheet."
     return None
 
