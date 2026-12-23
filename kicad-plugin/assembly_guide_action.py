@@ -16,11 +16,10 @@ except ImportError:  # running from a checkout of the repository
     import pcb_assembly_guide as guide
 
 TITLE = "PCB Assembly Guide"
+# The order of the parts on each side. Which side to work on is chosen in the guide itself.
 ORDERS = [
-    ("smd-first", "Surface-mount on both sides, then through-hole"),
-    ("top-first", "Whole top side, then the bottom"),
-    ("bottom-first", "Whole bottom side, then the top"),
-    ("smallest-first", "Smallest parts first"),
+    ("smd-first", "ICs first, then smallest to largest"),
+    ("smallest-first", "Strictly smallest first"),
 ]
 DEFAULTS = {"order": "smd-first", "use_3d": True, "fill": True, "open": True}
 
@@ -88,7 +87,7 @@ class OptionsDialog(wx.Dialog):
 
         grid = wx.FlexGridSizer(cols=2, vgap=8, hgap=8)
         grid.AddGrowableCol(1, 1)
-        grid.Add(wx.StaticText(self, label="Soldering order:"), 0, wx.ALIGN_CENTER_VERTICAL)
+        grid.Add(wx.StaticText(self, label="Order on each side:"), 0, wx.ALIGN_CENTER_VERTICAL)
         self.order = wx.Choice(self, choices=[label for _, label in ORDERS])
         self.order.SetSelection([key for key, _ in ORDERS].index(settings["order"]))
         grid.Add(self.order, 1, wx.EXPAND)

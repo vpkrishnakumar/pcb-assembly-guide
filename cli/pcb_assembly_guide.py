@@ -280,6 +280,11 @@ class Component:
         return match.group(0) if match else None
 
     @property
+    def pin_count(self):
+        """Pins as a datasheet counts them: pads that share a name, such as a ground pad drawn in pieces, are one."""
+        return len({pad.name for pad in self.pads if pad.name})
+
+    @property
     def dimensions(self):
         return "%.1f \u00d7 %.1f mm" % (max(self.width, self.depth), min(self.width, self.depth))
 
@@ -557,12 +562,12 @@ def numeric_compare(a, b):
 
 
 STAGE_TITLES = ["Top \u00b7 SMD", "Bottom \u00b7 SMD", "Top \u00b7 Through-hole", "Bottom \u00b7 Through-hole"]
-PRESETS = {  # stage indices in soldering order
-    "smd-first": [0, 1, 2, 3],
-    "smallest-first": [0, 1, 2, 3],
-    "top-first": [0, 2, 1, 3],
-    "bottom-first": [1, 3, 0, 2],
-}
+# Place of each stage in the plan: the whole top side, then the whole bottom side, surface-mount before
+# through-hole. The guide works on one side at a time, the one the reader has turned the board to.
+STAGE_RANK = {0: 0, 2: 1, 1: 2, 3: 3}
+PRESETS = ("smd-first", "smallest-first")
+# Earlier versions also took these. The side is now chosen in the guide itself, so they mean the default.
+RETIRED_PRESETS = ("top-first", "bottom-first")
 
 
 def stage_of(c):
@@ -586,8 +591,9 @@ def walk_order(members):
 
 
 def assembly_plan(components, preset="smd-first"):
-    """ICs first while the pads are easy to reach, then smallest body to largest, identical parts together."""
-    rank = {stage: index for index, stage in enumerate(PRESETS[preset])}
+    """ICs first while the pads are easy to reach, then smallest body to largest, identical parts together.
+    Every top-side step comes before every bottom-side step."""
+    rank = STAGE_RANK
     buckets = {}
     for c in components:
         buckets.setdefault((stage_of(c), c.value, c.footprint), []).append(c)
@@ -958,6 +964,7 @@ def guide_data(name, components, glb, filled, preset="smd-first"):
         cx, cy = c.center
         part = {
             "value": c.value, "fp": c.footprint, "kind": c.kind_name, "dims": c.dimensions, "pads": c.pad_count,
+            "pins": c.pin_count,
             "bottom": c.is_bottom, "tht": c.is_tht, "x": rounded(cx), "y": rounded(cy), "rot": c.rotation,
             "w": rounded(c.width), "d": rounded(c.depth), "reach": rounded(c.reach), "prefix": c.prefix,
             "qty": quantity.get(c.value + "|" + c.footprint, 1), "nets": c.nets,
@@ -1025,8 +1032,9 @@ def main(argv=None):
     parser.add_argument("board", help="the .kicad_pcb file")
     parser.add_argument("-o", "--output", help="where to write the page (default: <board name>-assembly-guide.html "
                                                "in the current folder)")
-    parser.add_argument("--order", choices=sorted(PRESETS), default="smd-first",
-                        help="soldering order (default: smd-first, SMD on both sides then through-hole)")
+    parser.add_argument("--order", choices=PRESETS + RETIRED_PRESETS, default="smd-first", metavar="ORDER",
+                        help="order of the parts on each side: smd-first (default: ICs first, then smallest to "
+                             "largest) or smallest-first (ICs not moved up). The side is chosen in the guide.")
     parser.add_argument("--no-fill", action="store_true",
                         help="do not borrow KiCad library models for chip parts that have no 3D model")
     parser.add_argument("--no-3d", action="store_true", help="skip the KiCad 3D export and draw simple boxes")
@@ -1040,7 +1048,8 @@ def main(argv=None):
     output = Path(options.output).expanduser() if options.output else Path.cwd() / (name + "-assembly-guide.html")
     try:
         components, glb, filled, warning = load_board(board, not options.no_fill, not options.no_3d)
-        data = guide_data(name, components, glb, filled, options.order)
+        order = "smd-first" if options.order in RETIRED_PRESETS else options.order
+        data = guide_data(name, components, glb, filled, order)
         write_guide(data, glb, output)
     except (OSError, RuntimeError) as error:
         print("error: %s" % error, file=sys.stderr)

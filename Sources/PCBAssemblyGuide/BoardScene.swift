@@ -73,9 +73,14 @@ final class BoardSceneController {
         ring.geometry = SCNTorus(ringRadius: 1, pipeRadius: 0.1)
         ring.geometry?.materials = [marker(NSColor(srgbRed: 0.25, green: 1, blue: 0.45, alpha: 1), overlay: true)]
         ring.renderingOrder = 100
-        let pulse = SCNAction.sequence([.scale(to: 1.25, duration: 0.55), .scale(to: 1, duration: 0.55)])
-        pulse.timingMode = .easeInEaseOut
-        ring.runAction(.repeatForever(pulse))
+        // The ring breathes so the eye finds it. It holds still when the Mac is set to reduce motion.
+        if NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+            ring.simdScale = simd_float3(repeating: 1.12)
+        } else {
+            let pulse = SCNAction.sequence([.scale(to: 1.25, duration: 0.55), .scale(to: 1, duration: 0.55)])
+            pulse.timingMode = .easeInEaseOut
+            ring.runAction(.repeatForever(pulse))
+        }
 
         pinDot.geometry = SCNSphere(radius: 0.2)
         pinDot.geometry?.materials = [marker(red, overlay: false)]
@@ -545,7 +550,7 @@ final class BoardSceneController {
         let tilt: Float = flat ? 0 : 28 * .pi / 180
         let pov = view?.pointOfView ?? cameraNode
         SCNTransaction.begin()
-        SCNTransaction.animationDuration = animated ? 0.45 : 0
+        SCNTransaction.animationDuration = animated && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion ? 0.45 : 0
         flipped = bottom
         flipNode.eulerAngles = SCNVector3(0, 0, bottom ? CGFloat.pi : 0)
         pov.camera?.usesOrthographicProjection = flat

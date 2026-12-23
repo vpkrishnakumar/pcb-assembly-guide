@@ -12,7 +12,14 @@ struct GuideApp: App {
                 .onAppear { model.openInitialBoard() }
                 .onOpenURL { model.open($0) }
         }
+        // Wide enough that every toolbar control is on show, not folded into the overflow menu.
+        .defaultSize(width: 1320, height: 820)
         .commands {
+            CommandGroup(replacing: .textEditing) {
+                Button("Find Part…") { model.focusSearch() }
+                    .keyboardShortcut("f")
+                    .disabled(!model.isReady)
+            }
             CommandGroup(replacing: .newItem) {
                 Button("Open Board…") { model.openPanel() }
                     .keyboardShortcut("o")
@@ -34,6 +41,11 @@ struct GuideApp: App {
                 }
                 .disabled(!model.isReady)
                 Divider()
+                Button(model.shownBottom ? "Turn Board to Top Side" : "Turn Board to Bottom Side") {
+                    model.turn(toBottom: !model.shownBottom)
+                }
+                .keyboardShortcut("t")
+                .disabled(!model.isReady)
                 Toggle("Flat View", isOn: $model.flatView)
                     .keyboardShortcut("f", modifiers: [.command, .shift])
                     .disabled(!model.isReady)
@@ -77,13 +89,20 @@ struct ContentView: View {
             }
             ToolbarItemGroup {
                 if model.isReady {
-                    UnitMenu()
-                    Toggle("Flat View", systemImage: "square.grid.3x3", isOn: $model.flatView)
+                    // Words, not an icon: which side is up has to be unmistakable.
+                    Picker("Side", selection: Binding(get: { model.shownBottom }, set: { model.turn(toBottom: $0) })) {
+                        Text("Top").tag(false)
+                        Text("Bottom").tag(true)
+                    }
+                    .pickerStyle(.segmented)
+                    .help("Turn the board over (⌘T). The guide works on the side shown and never turns the board by itself.")
+                    Toggle("Flat View", systemImage: "view.2d", isOn: $model.flatView)
                         .help("Flat top-down view, like the silkscreen drawing")
                     Button("Whole Board", systemImage: "arrow.up.left.and.arrow.down.right") { model.fitBoard() }
                         .help("Zoom out to the whole board")
                     Toggle("Show All Parts", systemImage: "eye", isOn: $model.showAll)
                         .help("Preview the fully assembled board")
+                    UnitMenu()
                     Button("Bench Display", systemImage: "rectangle.on.rectangle") { model.openBenchDisplay() }
                         .help("Open a large-type window for a second screen or iPad")
                     Toggle("Voice", systemImage: "mic", isOn: Binding(get: { model.voiceOn }, set: { model.setVoice($0) }))
@@ -138,9 +157,10 @@ private struct StartView: View {
 
     var body: some View {
         VStack(spacing: 14) {
-            Image(systemName: "cpu")
-                .font(.system(size: 52))
-                .foregroundStyle(.secondary)
+            Image(nsImage: NSApp.applicationIconImage)
+                .resizable()
+                .frame(width: 96, height: 96)
+                .accessibilityHidden(true)
             Text("Open a KiCad board to start assembling")
                 .font(.title2)
             Text("Choose a .kicad_pcb file, or drop one on this window.")
@@ -263,41 +283,92 @@ struct SceneContainer: NSViewRepresentable {
 
 // MARK: Sidebar
 
+/// The system search field. Return goes to the best match and Escape clears it, as in any Mac app.
+private struct SearchField: NSViewRepresentable {
+    @Binding var text: String
+    let prompt: String
+    let onSubmit: () -> Void
+    /// Hands the field to the model, so Find (⌘F) can put the cursor in it.
+    let onCreate: (NSSearchField) -> Void
+
+    func makeCoordinator() -> Coordinator { Coordinator(self) }
+
+    func makeNSView(context: Context) -> NSSearchField {
+        let field = NSSearchField()
+        field.placeholderString = prompt
+        field.delegate = context.coordinator
+        field.target = context.coordinator
+        field.action = #selector(Coordinator.changed(_:))
+        field.sendsSearchStringImmediately = true
+        field.setAccessibilityLabel("Find a part")
+        field.stringValue = text
+        onCreate(field)
+        return field
+    }
+
+    func updateNSView(_ field: NSSearchField, context: Context) {
+        context.coordinator.parent = self
+        if field.stringValue != text { field.stringValue = text }
+    }
+
+    final class Coordinator: NSObject, NSSearchFieldDelegate {
+        var parent: SearchField
+
+        init(_ parent: SearchField) { self.parent = parent }
+
+        /// Typing, and the field's own clear button.
+        @objc func changed(_ field: NSSearchField) {
+            if parent.text != field.stringValue { parent.text = field.stringValue }
+        }
+
+        func controlTextDidChange(_ notification: Notification) {
+            if let field = notification.object as? NSSearchField { changed(field) }
+        }
+
+        func control(_ control: NSControl, textView: NSTextView, doCommandBy selector: Selector) -> Bool {
+            guard selector == #selector(NSResponder.insertNewline(_:)) else { return false }
+            parent.onSubmit()
+            return true
+        }
+    }
+}
+
 private struct Sidebar: View {
     @EnvironmentObject private var model: AppModel
 
     var body: some View {
-        if model.tab == .test {
-            TestList()
-        } else {
-            partList
+        VStack(spacing: 0) {
+            SearchField(text: $model.search, prompt: "Find R101, C12, 10k…",
+                        onSubmit: { model.submitSearch() }, onCreate: { model.searchField = $0 })
+                .padding(.horizontal, 10)
+                .padding(.bottom, 8)
+            if !model.search.trimmingCharacters(in: .whitespaces).isEmpty {
+                SearchResults()
+            } else if model.tab == .test {
+                TestList()
+            } else {
+                StepList()
+            }
         }
     }
+}
 
-    private var partList: some View {
-        VStack(spacing: 0) {
-            HStack {
-                Image(systemName: "magnifyingglass")
-                    .foregroundStyle(.secondary)
-                TextField("Find R114, 10k, 0402…", text: $model.search)
-                    .textFieldStyle(.plain)
-                if !model.search.isEmpty {
-                    Button("Clear", systemImage: "xmark.circle.fill") { model.search = "" }
-                        .labelStyle(.iconOnly)
-                        .buttonStyle(.plain)
-                        .foregroundStyle(.secondary)
-                }
-            }
-            .padding(8)
-            .background(.quaternary.opacity(0.5), in: RoundedRectangle(cornerRadius: 8))
-            .padding(.horizontal, 10)
-            .padding(.bottom, 6)
-            if model.search.trimmingCharacters(in: .whitespaces).isEmpty {
-                StepList()
-            } else {
-                SearchResults()
-            }
+/// A list row that is a real button: it takes a click, the keyboard and VoiceOver alike.
+private struct RowButton<Label: View>: View {
+    let isCurrent: Bool
+    let action: () -> Void
+    @ViewBuilder let label: Label
+
+    var body: some View {
+        Button(action: action) {
+            label
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .contentShape(Rectangle())
         }
+        .buttonStyle(.plain)
+        .accessibilityAddTraits(isCurrent ? .isSelected : [])
+        // Orange is the part in hand: the same colour the part glows on the board.
+        .listRowBackground(isCurrent ? Color.orange.opacity(0.2) : Color.clear)
     }
 }
 
@@ -305,62 +376,74 @@ private struct StepRow: View {
     @EnvironmentObject private var model: AppModel
     let ref: String
     let index: Int
-    var detail: String?
 
     var body: some View {
         let isCurrent = index == model.currentIndex
         let isPlaced = model.placed.contains(ref)
         let note = model.note(for: ref)
-        HStack {
-            Image(systemName: isCurrent ? "arrow.right.circle.fill" : isPlaced ? "checkmark.circle.fill" : "circle")
-                .foregroundStyle(isCurrent ? Color.orange : isPlaced ? Color.green : Color.secondary)
-            Text(ref)
-                .fontWeight(isCurrent ? .semibold : .regular)
-                .foregroundStyle(isPlaced && !isCurrent ? .secondary : .primary)
-            if let detail {
-                Text(detail)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-            }
-            Spacer()
-            if !note.isEmpty {
-                Image(systemName: note.flag == .none ? "note.text" : note.flag.symbol)
-                    .foregroundStyle(.yellow)
+        RowButton(isCurrent: isCurrent, action: { model.jump(to: index) }) {
+            HStack {
+                // The mark says what has been done; the highlight says which row is the current one.
+                Image(systemName: isPlaced ? "checkmark.circle.fill" : isCurrent ? "arrow.right.circle.fill" : "circle")
+                    .foregroundStyle(isPlaced ? Color.green : isCurrent ? Color.orange : Color.secondary)
+                    .accessibilityLabel(isPlaced ? "Placed" : isCurrent ? "Current" : "Not placed")
+                Text(ref)
+                    .fontWeight(isCurrent ? .semibold : .regular)
+                    .foregroundStyle(isPlaced && !isCurrent ? .secondary : .primary)
+                Spacer()
+                if !note.isEmpty {
+                    Image(systemName: note.flag == .none ? "note.text" : note.flag.symbol)
+                        .foregroundStyle(.yellow)
+                        .accessibilityLabel(note.flag == .none ? "Has a note" : note.flag.title)
+                }
             }
         }
-        .contentShape(Rectangle())
-        .onTapGesture { model.jump(to: index) }
-        .listRowBackground(isCurrent ? Color.orange.opacity(0.18) : Color.clear)
     }
 }
 
+/// The parts of the side being assembled, in order.
 private struct StepList: View {
     @EnvironmentObject private var model: AppModel
 
     var body: some View {
-        ScrollViewReader { proxy in
-            List {
-                ForEach(model.plan.groups) { group in
-                    Section {
-                        ForEach(Array(group.refs.enumerated()), id: \.element) { offset, ref in
-                            StepRow(ref: ref, index: group.firstStep + offset)
-                                .id(ref)
+        let groups = model.sideGroups
+        if groups.isEmpty {
+            Text("No parts on the \(model.isBottomSide ? "bottom" : "top") side.")
+                .foregroundStyle(.secondary)
+                .padding(16)
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        } else {
+            ScrollViewReader { proxy in
+                List {
+                    ForEach(groups) { group in
+                        Section {
+                            ForEach(Array(group.refs.enumerated()), id: \.element) { offset, ref in
+                                StepRow(ref: ref, index: group.firstStep + offset)
+                                    .id(ref)
+                            }
+                        } header: {
+                            header(group)
                         }
-                    } header: {
-                        header(group)
                     }
                 }
-            }
-            .listStyle(.sidebar)
-            .onChange(of: model.currentIndex) { _, index in
-                guard index < model.plan.steps.count else { return }
-                withAnimation { proxy.scrollTo(model.plan.steps[index], anchor: .center) }
+                .listStyle(.sidebar)
+                .onChange(of: model.currentIndex) { _, index in
+                    guard index < model.plan.steps.count else { return }
+                    withAnimation { proxy.scrollTo(model.plan.steps[index], anchor: .center) }
+                }
+                .onAppear {
+                    // A board reopened part-way through starts with its current step in view.
+                    guard model.currentIndex < model.plan.steps.count else { return }
+                    let ref = model.plan.steps[model.currentIndex]
+                    DispatchQueue.main.async { proxy.scrollTo(ref, anchor: .center) }
+                }
             }
         }
     }
 
     private func header(_ group: PartGroup) -> some View {
         let done = group.refs.filter(model.placed.contains).count
+        let stage = group.stage == .topTHT || group.stage == .bottomTHT ? "Through-hole" : "SMD"
         return VStack(alignment: .leading, spacing: 1) {
             HStack {
                 Text(group.value.isEmpty ? group.footprint : group.value)
@@ -370,31 +453,47 @@ private struct StepList: View {
                 Text("\(done)/\(group.refs.count)")
                     .monospacedDigit()
             }
-            Text("\(group.stage.title) · \(group.sizeLabel ?? group.footprint)")
+            Text("\(stage) · \(group.sizeLabel ?? group.footprint)")
                 .font(.caption)
                 .lineLimit(1)
+                .help(group.footprint)
         }
     }
 }
 
+/// Parts found by name, on either side of the board. Choosing one goes to it.
 private struct SearchResults: View {
     @EnvironmentObject private var model: AppModel
 
     var body: some View {
-        let query = model.search.trimmingCharacters(in: .whitespaces)
-        let matches = model.plan.steps.enumerated().filter { _, ref in
-            guard let part = model.component(ref) else { return false }
-            return [part.ref, part.value, part.footprint].contains { $0.localizedCaseInsensitiveContains(query) }
-        }
+        let matches = model.searchMatches
+        let shown = model.shownBottom
         List {
             if matches.isEmpty {
-                Text("No parts match “\(query)”.")
+                Text("No part matches “\(model.search.trimmingCharacters(in: .whitespaces))”.")
                     .foregroundStyle(.secondary)
             }
-            ForEach(matches, id: \.element) { index, ref in
-                let part = model.component(ref)
-                StepRow(ref: ref, index: index,
-                        detail: [part?.value, part?.sizeLabel].compactMap { $0 }.joined(separator: " · "))
+            ForEach(matches) { part in
+                let isCurrent = model.tab == .test ? model.selectedRef == part.ref : model.current?.ref == part.ref
+                RowButton(isCurrent: isCurrent, action: { model.show(part.ref) }) {
+                    HStack(alignment: .firstTextBaseline) {
+                        Text(part.ref)
+                            .fontWeight(.semibold)
+                        Text([part.value, part.sizeLabel].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · "))
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                        Spacer()
+                        // Said in words for a part on the other side, because going to it turns the board over.
+                        if part.isBottom != shown {
+                            Text(part.isBottom ? "Bottom" : "Top")
+                                .font(.caption.weight(.semibold))
+                        } else if model.placed.contains(part.ref), model.tab != .test {
+                            Image(systemName: "checkmark")
+                                .foregroundStyle(.green)
+                                .accessibilityLabel("Placed")
+                        }
+                    }
+                }
             }
         }
         .listStyle(.sidebar)
@@ -414,10 +513,13 @@ private struct InfoPanel: View {
                 }
                 if let part = model.current, let group = model.currentGroup {
                     PartHeadline(part: part)
-                    Text(part.footprint)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(2)
+                    // Left out when it would only repeat the package name above it.
+                    if part.footprint != part.sizeLabel, !part.value.isEmpty {
+                        Text(part.footprint)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(2)
+                    }
                     Divider()
                     Label("\(part.isBottom ? "Bottom" : "Top") side · \(part.isTHT ? "through-hole" : "surface-mount")",
                           systemImage: part.isBottom ? "square.bottomhalf.filled" : "square.tophalf.filled")
@@ -429,13 +531,7 @@ private struct InfoPanel: View {
                     Divider()
                     NoteEditor(ref: part.ref)
                 } else {
-                    Text("All parts placed")
-                        .font(.title.bold())
-                    Text("\(model.plan.steps.count) components on board \(model.state.unit + 1).")
-                        .foregroundStyle(.secondary)
-                    if model.testPlan != nil {
-                        Button("Open Test Plan") { model.openTestPlan() }
-                    }
+                    SideFinished()
                 }
                 if !model.modelSummary.isEmpty || model.warning != nil || model.voiceMessage != nil {
                     Divider()
@@ -451,7 +547,100 @@ private struct InfoPanel: View {
             .frame(maxWidth: .infinity, alignment: .leading)
         }
         .frame(width: 340)
-        .background(.regularMaterial)
+    }
+}
+
+/// Shown when nothing is left to place on the side being assembled. The board is never turned over from
+/// here by itself: the person at the bench turns the real board first, then says so.
+private struct SideFinished: View {
+    @EnvironmentObject private var model: AppModel
+
+    var body: some View {
+        let bottom = model.isBottomSide
+        let side = bottom ? "bottom" : "top", other = bottom ? "top" : "bottom"
+        let total = model.total(bottom: bottom), left = model.remaining(bottom: !bottom)
+        if model.allPlaced {
+            Text("All parts placed")
+                .font(.title.bold())
+            Text("\(model.plan.steps.count) parts on board \(model.state.unit + 1). Inspect every joint, check for solder bridges, and clean off the flux.")
+                .fixedSize(horizontal: false, vertical: true)
+            HStack {
+                Button("Start Testing") { model.tab = .test }
+                    .help("Go to the power-up test for this board (⌘5)")
+                if model.testPlan != nil {
+                    Button("Open Test Plan") { model.openTestPlan() }
+                }
+            }
+        } else {
+            Text(total == 0 ? "Nothing to place on the \(side) side" : "\(bottom ? "Bottom" : "Top") side finished")
+                .font(.title.bold())
+                .fixedSize(horizontal: false, vertical: true)
+            if total > 0 {
+                Text("All \(total) parts on the \(side) side are placed. Inspect the joints and check for solder bridges before you turn the board over.")
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            Text("\(left) \(left == 1 ? "part is" : "parts are") left on the \(other) side. Turn the board over on the bench, then turn it here.")
+                .fixedSize(horizontal: false, vertical: true)
+            Button("Turn to \(bottom ? "Top" : "Bottom") Side") { model.turn(toBottom: !bottom) }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.large)
+        }
+    }
+}
+
+/// Type that is read from across the bench: a value, a package, a voltage. The sizes are fixed on purpose,
+/// because the distance to the screen sets them, not the reader's text-size setting.
+extension Font {
+    static func bench(_ size: CGFloat, _ weight: Font.Weight = .bold) -> Font {
+        .system(size: size, weight: weight)
+    }
+}
+
+/// A small copy of a marker drawn on the 3D board, put beside the words that explain it. The dark ground is
+/// the 3D view's own, so the marker looks here as it does there, in a light window too.
+private struct MarkerKey: View {
+    enum Mark {
+        /// The red dot at the cathode, positive pad or pin 1.
+        case dot
+        /// The blue outline round a jumper's two pads.
+        case pads
+        /// A probe tag: "V" in red or "COM" in white.
+        case tag(String, isRed: Bool)
+    }
+
+    let mark: Mark
+
+    private static let ground = Color(white: 0.11)
+    private static let red = Color(.sRGB, red: 1, green: 0.15, blue: 0.15)
+    private static let blue = Color(.sRGB, red: 0.1, green: 0.85, blue: 1)
+
+    var body: some View {
+        Group {
+            switch mark {
+            case .dot:
+                Circle()
+                    .fill(Self.red)
+                    .frame(width: 9, height: 9)
+                    .frame(width: 22, height: 22)
+            case .pads:
+                HStack(spacing: 3) {
+                    ForEach(0..<2, id: \.self) { _ in
+                        Rectangle()
+                            .strokeBorder(Self.blue, lineWidth: 1.5)
+                            .frame(width: 6, height: 10)
+                    }
+                }
+                .frame(width: 22, height: 22)
+            case .tag(let text, let isRed):
+                Text(text)
+                    .font(.bench(12))
+                    .foregroundStyle(isRed ? Self.red : Color(white: 0.97))
+                    .padding(.horizontal, 5)
+                    .frame(minWidth: 22, minHeight: 22)
+            }
+        }
+        .background(Self.ground, in: RoundedRectangle(cornerRadius: 4))
+        .accessibilityHidden(true)
     }
 }
 
@@ -460,31 +649,30 @@ private struct PartHeadline: View {
     let part: Component
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
+        VStack(alignment: .leading, spacing: 6) {
             HStack(alignment: .firstTextBaseline) {
                 Text(part.ref)
-                    .font(.system(size: 22, weight: .semibold, design: .rounded))
+                    .font(.bench(22, .semibold))
                 Spacer()
                 Text(part.kindName)
                     .foregroundStyle(.secondary)
             }
             Text(part.value.isEmpty ? part.footprint : part.value)
-                .font(.system(size: 46, weight: .heavy, design: .rounded))
+                .font(.bench(46))
                 .minimumScaleFactor(0.4)
                 .lineLimit(1)
-            HStack(alignment: .firstTextBaseline, spacing: 10) {
+            HStack(alignment: .firstTextBaseline, spacing: 12) {
                 if let size = part.sizeLabel {
                     Text(size)
-                        .font(.system(size: 34, weight: .bold, design: .rounded))
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 2)
-                        .background(Color.accentColor.opacity(0.25), in: RoundedRectangle(cornerRadius: 8))
+                        .font(.bench(32, .semibold))
+                        .minimumScaleFactor(0.5)
+                        .lineLimit(1)
                 }
                 VStack(alignment: .leading, spacing: 1) {
                     Text(part.dimensions)
-                        .font(.title3.weight(.medium))
-                    if part.padCount > 2 {
-                        Text("\(part.padCount) pins")
+                        .font(.title3)
+                    if part.pinCount > 2 {
+                        Text("\(part.pinCount) pins")
                             .foregroundStyle(.secondary)
                     }
                 }
@@ -504,24 +692,28 @@ private struct PickCount: View {
         let onBoard = model.boardQuantity(of: part)
         HStack(alignment: .center, spacing: 12) {
             Text("×\(group.refs.count)")
-                .font(.system(size: 40, weight: .heavy, design: .rounded))
+                .font(.bench(34))
                 .monospacedDigit()
             VStack(alignment: .leading, spacing: 2) {
                 Text(group.refs.count == 1 ? "Take 1 of these" : "Take \(group.refs.count) of these")
                     .font(.headline)
-                Text("\(left) still to place"
-                     + (onBoard > group.refs.count ? " · \(onBoard) on the whole board" : ""))
-                    .font(.callout)
-                    .foregroundStyle(.secondary)
+                // Said only when it adds something: some are already on the board, or the other side has more.
+                let more = [left < group.refs.count ? "\(left) still to place" : nil,
+                            onBoard > group.refs.count ? "\(onBoard) on the whole board" : nil].compactMap { $0 }
+                if !more.isEmpty {
+                    Text(more.joined(separator: " · "))
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                }
             }
         }
-        .padding(10)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(Color.accentColor.opacity(0.15), in: RoundedRectangle(cornerRadius: 8))
+        .accessibilityElement(children: .combine)
     }
 }
 
-private struct Callout<Content: View>: View {
+/// A warning that must not be missed: which way round a part goes, or that power is about to go on.
+/// These are the only filled blocks in a panel. Everything else is plain type.
+private struct Warning<Content: View>: View {
     let color: Color
     @ViewBuilder let content: Content
 
@@ -529,8 +721,21 @@ private struct Callout<Content: View>: View {
         VStack(alignment: .leading, spacing: 4) { content }
             .padding(10)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .background(color.opacity(0.2), in: RoundedRectangle(cornerRadius: 8))
-            .overlay(RoundedRectangle(cornerRadius: 8).stroke(color.opacity(0.7)))
+            .background(color.opacity(0.16), in: RoundedRectangle(cornerRadius: 6))
+    }
+}
+
+/// A plain note: a headline with what it refers to, and the detail under it.
+private struct Note<Lead: View, Content: View>: View {
+    @ViewBuilder let lead: Lead
+    @ViewBuilder let content: Content
+
+    var body: some View {
+        HStack(alignment: .top, spacing: 8) {
+            lead
+            VStack(alignment: .leading, spacing: 4) { content }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 }
 
@@ -539,8 +744,13 @@ private struct CheckpointNote: View {
     let text: String
 
     var body: some View {
-        Callout(color: .yellow) {
-            Label("Checkpoint", systemImage: "pause.circle.fill")
+        Note {
+            Image(systemName: "pause.circle.fill")
+                .font(.title3)
+                .foregroundStyle(.yellow)
+                .accessibilityHidden(true)
+        } content: {
+            Text("Checkpoint")
                 .font(.headline)
             Text(text)
                 .font(.callout)
@@ -552,6 +762,7 @@ private struct CheckpointNote: View {
                 Button("Continue") { model.checkpoint = nil }
             }
         }
+        Divider()
     }
 }
 
@@ -562,8 +773,10 @@ private struct JumperNote: View {
     var body: some View {
         if let jumper = part.jumper {
             let unused = part.pads.map(\.name).filter { $0 != jumper.a.name && $0 != jumper.b.name }
-            Callout(color: .cyan) {
-                Label("Bridge pads \(jumper.a.name) and \(jumper.b.name)", systemImage: "link")
+            Note {
+                MarkerKey(mark: .pads)
+            } content: {
+                Text("Bridge pads \(jumper.a.name) and \(jumper.b.name)")
                     .font(.headline)
                 Text("Solder the link across the two pads outlined in blue."
                      + (unused.isEmpty ? "" : " Leave pad \(unused.joined(separator: ", ")) empty."))
@@ -580,16 +793,19 @@ private struct PolarityNote: View {
 
     var body: some View {
         if let polarity = part.polarity {
-            Callout(color: .red) {
-                Label(polarity.title, systemImage: "exclamationmark.triangle.fill")
-                    .font(.headline)
+            Warning(color: .red) {
+                HStack(spacing: 8) {
+                    MarkerKey(mark: .dot)
+                    Text(polarity.title)
+                        .font(.headline)
+                }
                 Text(polarity.detail)
                     .font(.callout)
                     .fixedSize(horizontal: false, vertical: true)
             }
         } else if part.isReversible {
             Label(part.reversibleNote, systemImage: "arrow.left.arrow.right")
-                .foregroundStyle(.green)
+                .foregroundStyle(.secondary)
         }
     }
 }
@@ -623,7 +839,7 @@ private struct NetList: View {
             Text(pad)
                 .font(.system(.callout, design: .monospaced).weight(.semibold))
                 .frame(minWidth: 22, alignment: .trailing)
-            Text(net)
+            Text(net.hasPrefix("unconnected-(") ? "not connected" : net)
                 .font(.system(.callout, design: .monospaced))
                 .foregroundStyle(.secondary)
                 .lineLimit(1)
@@ -696,14 +912,17 @@ private struct ControlBar: View {
     @EnvironmentObject private var model: AppModel
 
     var body: some View {
-        let total = model.plan.steps.count
+        // Progress is counted on the side being assembled; the board menu has the count for the whole board.
+        let bottom = model.isBottomSide
+        let total = model.total(bottom: bottom), done = total - model.remaining(bottom: bottom)
         let isDone = model.current == nil
         HStack(spacing: 12) {
             Button("Back", systemImage: "chevron.left") { model.back() }
-                .disabled(model.currentIndex == 0)
+                .disabled(!model.canGoBack)
                 .help("Go back and un-mark the previous part (← or Page Up)")
-            ProgressView(value: Double(model.placed.count), total: Double(max(total, 1)))
-            Text("\(model.placed.count) / \(total)")
+            ProgressView(value: Double(done), total: Double(max(total, 1)))
+                .accessibilityLabel("\(bottom ? "Bottom" : "Top") side progress")
+            Text("\(bottom ? "Bottom" : "Top") \(done) / \(total)")
                 .monospacedDigit()
                 .foregroundStyle(.secondary)
             Button("Skip", systemImage: "chevron.right") { model.skip() }
@@ -779,32 +998,30 @@ private struct TestRow: View {
         let check = model.checks[index]
         let isCurrent = index == model.testIndex
         let verdict = model.verdict(for: check)
-        HStack {
-            Image(systemName: isCurrent ? "arrow.right.circle.fill" : verdict == true ? "checkmark.circle.fill"
-                  : verdict == false ? "xmark.circle.fill" : "circle")
-                .foregroundStyle(isCurrent ? Color.orange : verdict == true ? Color.green : verdict == false ? Color.red : Color.secondary)
-            VStack(alignment: .leading, spacing: 1) {
-                Text(check.name)
-                    .fontWeight(isCurrent ? .semibold : .regular)
-                    .lineLimit(1)
-                Text(check.kind == .short ? "No short to ground"
-                     : model.expected(for: check).map { "Expect " + TestCheck.format($0) } ?? "Expected voltage not set")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            }
-            Spacer()
-            if let measured = model.result(for: check)?.measured {
-                Text(TestCheck.format(measured))
-                    .monospacedDigit()
-                    .foregroundStyle(verdict == false ? Color.red : Color.secondary)
-            } else if isCurrent, verdict != nil {
-                Image(systemName: verdict == true ? "checkmark" : "xmark")
-                    .foregroundStyle(verdict == true ? Color.green : Color.red)
+        RowButton(isCurrent: isCurrent, action: { model.selectCheck(index) }) {
+            HStack {
+                // The mark says how the check went; the highlight says which row is the current one.
+                Image(systemName: verdict == true ? "checkmark.circle.fill" : verdict == false ? "xmark.circle.fill"
+                      : isCurrent ? "arrow.right.circle.fill" : "circle")
+                    .foregroundStyle(verdict == true ? Color.green : verdict == false ? Color.red : isCurrent ? Color.orange : Color.secondary)
+                    .accessibilityLabel(verdict == true ? "Passed" : verdict == false ? "Failed" : isCurrent ? "Current" : "Not done")
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(check.name)
+                        .fontWeight(isCurrent ? .semibold : .regular)
+                        .lineLimit(1)
+                    Text(check.kind == .short ? "No short to ground"
+                         : model.expected(for: check).map { "Expect " + TestCheck.format($0) } ?? "Expected voltage not set")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
+                if let measured = model.result(for: check)?.measured {
+                    Text(TestCheck.format(measured))
+                        .monospacedDigit()
+                        .foregroundStyle(verdict == false ? Color.red : Color.secondary)
+                }
             }
         }
-        .contentShape(Rectangle())
-        .onTapGesture { model.selectCheck(index) }
-        .listRowBackground(isCurrent ? Color.orange.opacity(0.18) : Color.clear)
     }
 }
 
@@ -828,7 +1045,7 @@ private struct TestPanel: View {
                     .font(.callout)
                     .foregroundStyle(.secondary)
                     Text(check.name)
-                        .font(.system(size: 22, weight: .semibold, design: .rounded))
+                        .font(.bench(22, .semibold))
                         .lineLimit(2)
                     if check.kind == .short {
                         shortCheck(check)
@@ -854,16 +1071,15 @@ private struct TestPanel: View {
             .frame(maxWidth: .infinity, alignment: .leading)
         }
         .frame(width: 340)
-        .background(.regularMaterial)
     }
 
     @ViewBuilder
     private func shortCheck(_ check: TestCheck) -> some View {
         let verdict = model.verdict(for: check)
         Text("No short")
-            .font(.system(size: 46, weight: .heavy, design: .rounded))
+            .font(.bench(46))
         Text("Power off · meter on continuity")
-            .font(.title3.weight(.medium))
+            .font(.title3)
         ForEach(check.notes, id: \.self) { line in
             Label(line, systemImage: "exclamationmark.triangle.fill")
                 .font(.callout.weight(.medium))
@@ -893,13 +1109,18 @@ private struct TestPanel: View {
         let expected = model.expected(for: check)
         let verdict = model.verdict(for: check)
         let reading = model.result(for: check)?.measured
+        Text("Should read")
+            .font(.callout)
+            .foregroundStyle(.secondary)
         Text(expected.map(TestCheck.format) ?? "Not set")
-            .font(.system(size: 46, weight: .heavy, design: .rounded))
+            .font(.bench(46))
+            .monospacedDigit()
             .minimumScaleFactor(0.4)
             .lineLimit(1)
         if let limits = model.limits(for: check) {
             Text("Pass between \(String(format: "%.2f", limits.lowerBound)) and \(TestCheck.format(limits.upperBound))")
-                .font(.title3.weight(.medium))
+                .font(.title3)
+                .monospacedDigit()
         } else {
             Text(check.unknownNote ?? "The design does not say what this point should read. Type it under Expected below.")
                 .font(.callout)
@@ -976,7 +1197,7 @@ private struct TestPanel: View {
     private var powerNotice: some View {
         let shorted = model.checks.contains { $0.kind == .short && model.verdict(for: $0) == false }
         let untested = model.checks.contains { $0.kind == .short && model.verdict(for: $0) == nil }
-        return Callout(color: shorted ? .red : .yellow) {
+        return Warning(color: shorted ? .red : .yellow) {
             Label(shorted ? "A short check failed" : "Connect power now", systemImage: shorted ? "xmark.octagon.fill" : "bolt.fill")
                 .font(.headline)
             Text(shorted ? "Do not power the board until the short is fixed."
@@ -989,50 +1210,64 @@ private struct TestPanel: View {
 
     private func probes(_ check: TestCheck) -> some View {
         let red = model.probe(for: check), black = model.ground(for: check)
-        return VStack(alignment: .leading, spacing: 8) {
-            Callout(color: .red) {
-                Label("Red probe: \(red.label)", systemImage: "circle.fill")
+        // Each probe is introduced by the tag it carries on the board.
+        return VStack(alignment: .leading, spacing: 10) {
+            Divider()
+            Note {
+                MarkerKey(mark: .tag("V", isRed: true))
+            } content: {
+                Text("Red probe: \(red.label)")
                     .font(.headline)
                 Text("\(red.sideNote). Ringed in green and tagged V.")
                     .font(.callout)
+                    .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
                 HStack {
                     Button("Show It") { model.showProbePoint() }
+                        .accessibilityLabel("Show the red probe's pad")
                     if model.isProbeMoved(check) {
                         Button("Use Suggested Pad") { model.resetProbe() }
                             .help("Go back to \(check.probe.label), the pad the plan suggests")
                     }
                 }
             }
-            Callout(color: .gray) {
-                Label("Black probe: \(black.label)", systemImage: "circle")
+            Note {
+                MarkerKey(mark: .tag("COM", isRed: false))
+            } content: {
+                Text("Black probe: \(black.label)")
                     .font(.headline)
                 Text("Ground. \(black.sideNote). Tagged COM.")
                     .font(.callout)
+                    .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
                 HStack {
                     Button("Show It") { model.showGroundPoint() }
+                        .accessibilityLabel("Show the black probe's pad")
                     if model.isGroundMoved {
                         Button("Use Suggested Pad") { model.resetGround() }
                             .help("Go back to \(check.ground.label), the pad the plan suggests")
                     }
                 }
             }
-            Text("Click any part on the board to see what its pads should read, or to measure there instead.")
+            Text("Click any part on the board, or find it by name, to see what its pads should read or to measure there instead.")
                 .font(.caption)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
+            Divider()
         }
     }
 
     private func hints(_ lines: [String]) -> some View {
-        Callout(color: .yellow) {
-            Label("What to check", systemImage: "wrench.and.screwdriver")
+        VStack(alignment: .leading, spacing: 4) {
+            Text("What to check")
                 .font(.headline)
             ForEach(lines, id: \.self) { line in
-                Text("• " + line)
-                    .font(.callout)
-                    .fixedSize(horizontal: false, vertical: true)
+                HStack(alignment: .firstTextBaseline, spacing: 6) {
+                    Text("•")
+                    Text(line)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .font(.callout)
             }
         }
     }
@@ -1101,7 +1336,7 @@ private struct PartCard: View {
                 .help("Go back to the current check (Esc)")
         }
         Text("\(part.ref) · \(part.value)")
-            .font(.system(size: 22, weight: .semibold, design: .rounded))
+            .font(.bench(22, .semibold))
             .lineLimit(2)
         Text("\(part.kindName) · \(part.isBottom ? "Bottom side" : "Top side")")
             .font(.callout)
@@ -1133,7 +1368,8 @@ private struct PartCard: View {
             let check = model.checks[index]
             let verdict = model.verdict(for: check)
             let reading = model.result(for: check)?.measured
-            Callout(color: verdict == true ? .green : verdict == false ? .red : .orange) {
+            Divider()
+            VStack(alignment: .leading, spacing: 4) {
                 HStack(alignment: .firstTextBaseline) {
                     Text(title)
                         .font(.headline)
@@ -1163,7 +1399,8 @@ private struct PartCard: View {
                           : "Open check \(index + 1) with the red probe on this pad")
             }
         case .ground:
-            Callout(color: .gray) {
+            Divider()
+            VStack(alignment: .leading, spacing: 4) {
                 HStack(alignment: .firstTextBaseline) {
                     Text(title)
                         .font(.headline)
@@ -1261,35 +1498,42 @@ private struct KitView: View {
 
     private func row(_ line: KitRow, boards: Int) -> some View {
         let pulled = model.state.kitted.contains(line.id)
-        return HStack(alignment: .firstTextBaseline, spacing: 12) {
-            Image(systemName: pulled ? "checkmark.square.fill" : "square")
-                .font(.title2)
-                .foregroundStyle(pulled ? Color.green : Color.secondary)
-            Text("×\(line.refs.count * boards)")
-                .font(.system(size: 30, weight: .heavy, design: .rounded))
-                .monospacedDigit()
-                .frame(width: 84, alignment: .leading)
-            VStack(alignment: .leading, spacing: 2) {
-                HStack(alignment: .firstTextBaseline) {
-                    Text(line.value.isEmpty ? line.footprint : line.value)
-                        .font(.title3.weight(.semibold))
-                    if let size = line.sizeLabel {
-                        Text(size)
+        // One button per line, so a line is ticked off with a click, the keyboard or VoiceOver.
+        return Button {
+            model.toggleKitted(line.id)
+        } label: {
+            HStack(alignment: .firstTextBaseline, spacing: 12) {
+                Image(systemName: pulled ? "checkmark.square.fill" : "square")
+                    .font(.title2)
+                    .foregroundStyle(pulled ? Color.green : Color.secondary)
+                    .accessibilityHidden(true)
+                Text("×\(line.refs.count * boards)")
+                    .font(.bench(28))
+                    .monospacedDigit()
+                    .frame(width: 84, alignment: .leading)
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack(alignment: .firstTextBaseline) {
+                        Text(line.value.isEmpty ? line.footprint : line.value)
                             .font(.title3.weight(.semibold))
-                            .padding(.horizontal, 6)
-                            .background(Color.accentColor.opacity(0.25), in: RoundedRectangle(cornerRadius: 5))
+                        // Two lines can differ only by package, so it is as dark as the value.
+                        if let size = line.sizeLabel {
+                            Text(size)
+                                .font(.title3)
+                        }
                     }
+                    Text(line.refs.joined(separator: " "))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(2)
                 }
-                Text(line.refs.joined(separator: " "))
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(2)
+                Spacer()
             }
-            Spacer()
+            .opacity(pulled ? 0.55 : 1)
+            .contentShape(Rectangle())
         }
-        .opacity(pulled ? 0.55 : 1)
-        .contentShape(Rectangle())
-        .onTapGesture { model.toggleKitted(line.id) }
+        .buttonStyle(.plain)
+        .accessibilityAddTraits(pulled ? .isSelected : [])
+        .accessibilityHint(pulled ? "Pulled from stock" : "Not pulled yet")
     }
 }
 
@@ -1310,7 +1554,7 @@ private struct OrderView: View {
                 .frame(maxWidth: 460)
                 HStack {
                     Text(model.state.customOrder == nil
-                         ? "Drag any group to move it earlier or later."
+                         ? "The guide works on one side at a time. Drag a group to move it earlier or later on its side."
                          : "You have rearranged the groups by hand.")
                         .foregroundStyle(.secondary)
                     if model.state.customOrder != nil {
@@ -1320,29 +1564,38 @@ private struct OrderView: View {
             }
             .padding(16)
             List {
-                ForEach(model.plan.groups) { group in
-                    HStack {
-                        Image(systemName: "line.3.horizontal")
-                            .foregroundStyle(.secondary)
-                        Text("\(group.id + 1).")
-                            .monospacedDigit()
-                            .foregroundStyle(.secondary)
-                            .frame(width: 34, alignment: .trailing)
-                        Text(group.value.isEmpty ? group.footprint : group.value)
-                            .fontWeight(.semibold)
-                        Text(group.sizeLabel ?? group.footprint)
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
-                        Spacer()
-                        Text(group.stage.title)
-                            .foregroundStyle(.secondary)
-                        Text("×\(group.refs.count)")
-                            .monospacedDigit()
-                            .frame(width: 44, alignment: .trailing)
+                ForEach([false, true], id: \.self) { bottom in
+                    let groups = model.plan.groups.filter { $0.stage.isBottom == bottom }
+                    if !groups.isEmpty {
+                        Section(bottom ? "Bottom side" : "Top side") {
+                            ForEach(Array(groups.enumerated()), id: \.element.id) { offset, group in
+                                row(group, number: offset + 1)
+                            }
+                            .onMove { model.moveGroups(bottom: bottom, from: $0, to: $1) }
+                        }
                     }
                 }
-                .onMove { model.moveGroups(from: $0, to: $1) }
             }
+        }
+    }
+
+    private func row(_ group: PartGroup, number: Int) -> some View {
+        HStack {
+            Text("\(number).")
+                .monospacedDigit()
+                .foregroundStyle(.secondary)
+                .frame(width: 34, alignment: .trailing)
+            Text(group.value.isEmpty ? group.footprint : group.value)
+                .fontWeight(.semibold)
+            Text(group.sizeLabel ?? group.footprint)
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+            Spacer()
+            Text(group.stage == .topTHT || group.stage == .bottomTHT ? "Through-hole" : "SMD")
+                .foregroundStyle(.secondary)
+            Text("×\(group.refs.count)")
+                .monospacedDigit()
+                .frame(width: 44, alignment: .trailing)
         }
     }
 }
@@ -1366,24 +1619,25 @@ private struct NotesView: View {
             .padding(16)
             List(refs, id: \.self) { ref in
                 let note = model.note(for: ref)
-                HStack(alignment: .firstTextBaseline, spacing: 10) {
-                    Image(systemName: note.flag == .none ? "note.text" : note.flag.symbol)
-                        .foregroundStyle(.yellow)
-                    Text(ref)
-                        .fontWeight(.semibold)
-                        .frame(width: 60, alignment: .leading)
-                    Text(model.component(ref)?.value ?? "")
-                        .frame(width: 160, alignment: .leading)
-                        .lineLimit(1)
-                    if note.flag != .none {
-                        Text(note.flag.title)
+                RowButton(isCurrent: false, action: { model.jump(toRef: ref) }) {
+                    HStack(alignment: .firstTextBaseline, spacing: 10) {
+                        Image(systemName: note.flag == .none ? "note.text" : note.flag.symbol)
+                            .foregroundStyle(.yellow)
+                            .accessibilityHidden(true)
+                        Text(ref)
+                            .fontWeight(.semibold)
+                            .frame(width: 60, alignment: .leading)
+                        Text(model.component(ref)?.value ?? "")
+                            .frame(width: 160, alignment: .leading)
+                            .lineLimit(1)
+                        if note.flag != .none {
+                            Text(note.flag.title)
+                        }
+                        Text(note.text)
+                            .foregroundStyle(.secondary)
+                        Spacer()
                     }
-                    Text(note.text)
-                        .foregroundStyle(.secondary)
-                    Spacer()
                 }
-                .contentShape(Rectangle())
-                .onTapGesture { model.jump(toRef: ref) }
             }
         }
     }
@@ -1402,20 +1656,20 @@ struct BenchView: View {
                 let verdict = model.verdict(for: check)
                 VStack(alignment: .leading, spacing: 6) {
                     Text(check.name)
-                        .font(.system(size: 40, weight: .semibold, design: .rounded))
+                        .font(.bench(40, .semibold))
                         .lineLimit(1)
                     Text(check.kind == .short ? "No short" : model.expected(for: check).map(TestCheck.format) ?? "Not set")
-                        .font(.system(size: 84, weight: .heavy, design: .rounded))
+                        .font(.bench(84))
                         .minimumScaleFactor(0.4)
                         .lineLimit(1)
                     Text("Red probe: \(model.probe(for: check).label)")
-                        .font(.system(size: 30, weight: .bold))
+                        .font(.bench(30))
                         .foregroundStyle(.red)
                     Text("Black probe: \(model.ground(for: check).label)")
-                        .font(.system(size: 30, weight: .bold))
+                        .font(.bench(30))
                     if let verdict {
                         Text(verdict ? "Passed" : "Failed")
-                            .font(.system(size: 30, weight: .bold))
+                            .font(.bench(30))
                             .foregroundStyle(verdict ? Color.green : Color.red)
                     }
                     Text("Check \(model.testIndex + 1) / \(model.checks.count)")
@@ -1429,34 +1683,53 @@ struct BenchView: View {
             } else if let part = model.current {
                 VStack(alignment: .leading, spacing: 6) {
                     Text(part.ref)
-                        .font(.system(size: 40, weight: .semibold, design: .rounded))
+                        .font(.bench(40, .semibold))
                     Text(part.value.isEmpty ? part.footprint : part.value)
-                        .font(.system(size: 84, weight: .heavy, design: .rounded))
+                        .font(.bench(84))
                         .minimumScaleFactor(0.4)
                         .lineLimit(1)
                     Text([part.sizeLabel, part.kindName, part.isBottom ? "Bottom side" : "Top side"]
                         .compactMap { $0 }.joined(separator: " · "))
-                        .font(.system(size: 34, weight: .bold, design: .rounded))
+                        .font(.bench(34))
                     if let jumper = part.jumper {
                         Text("Bridge pads \(jumper.a.name) and \(jumper.b.name)")
-                            .font(.system(size: 30, weight: .bold))
+                            .font(.bench(30))
                             .foregroundStyle(.cyan)
                     }
                     if let polarity = part.polarity {
                         Text(polarity.title)
-                            .font(.system(size: 30, weight: .bold))
+                            .font(.bench(30))
                             .foregroundStyle(.red)
                     }
                     if let group = model.currentGroup {
                         Text("Take ×\(group.refs.count)")
-                            .font(.system(size: 30, weight: .bold))
+                            .font(.bench(30))
                     }
-                    Text("\(model.placed.count) / \(model.plan.steps.count)")
+                    Text("\(part.isBottom ? "Bottom" : "Top") \(model.total(bottom: part.isBottom) - model.remaining(bottom: part.isBottom)) / \(model.total(bottom: part.isBottom))")
                         .font(.title2)
+                        .monospacedDigit()
                         .foregroundStyle(.secondary)
                 }
                 .padding(20)
                 .frame(maxWidth: 560, alignment: .leading)
+                .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 16))
+                .padding(20)
+            } else if model.tab != .test {
+                // Nothing left on this side. The board is turned over by hand, then in the main window.
+                let bottom = model.isBottomSide
+                let left = model.remaining(bottom: !bottom)
+                VStack(alignment: .leading, spacing: 6) {
+                    Text(model.allPlaced ? "All parts placed" : "\(bottom ? "Bottom" : "Top") side finished")
+                        .font(.bench(64))
+                        .minimumScaleFactor(0.4)
+                        .lineLimit(1)
+                    if !model.allPlaced {
+                        Text("\(left) left on the \(bottom ? "top" : "bottom") side. Turn the board over.")
+                            .font(.bench(30))
+                    }
+                }
+                .padding(20)
+                .frame(maxWidth: 640, alignment: .leading)
                 .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 16))
                 .padding(20)
             }

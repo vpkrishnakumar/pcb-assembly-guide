@@ -68,6 +68,9 @@ struct Component: Identifiable {
     /// Two-pad parts with no polarity can go either way round.
     var isReversible: Bool { polarity == nil && padCount == 2 }
 
+    /// Pins as a datasheet counts them: pads that share a name, such as a ground pad drawn in pieces, are one.
+    var pinCount: Int { Set(pads.map(\.name).filter { !$0.isEmpty }).count }
+
     var reversibleNote: String {
         Self.isBidirectionalTVS(value) || Self.isBidirectionalTVS(partNumber ?? "")
             ? "Bidirectional TVS: fits either way round" : "Not polarised: fits either way round"

@@ -23,14 +23,14 @@ It reads the board file directly, so there is no BOM export, plugin or position 
 - **Big value and package.** The value (`470R`, `100nF`) and size (`0402`, `QFN-32`) are shown large enough to read from across the bench, with the body dimensions in millimetres.
 - **Polarity and pin 1.** Diodes, LEDs, polarised capacitors and ICs get a red dot on the board at the cathode, positive pad or pin 1, plus a plain-language note on how to find that mark on the part. Parts that fit either way round say so.
 - **Kit list first.** A new board opens on a pick list with the quantity of every value, so you can take the right number of each part before you start.
-- **Sensible order.** Surface-mount before through-hole, ICs first, then small to large. Identical parts are grouped and walked in a short path across the board. Pick another preset or drag groups into your own order.
+- **One side at a time.** A **Top / Bottom** switch turns the board over, and the guide steps through the parts of the side that is up. When a side is finished it says so and waits for you to turn the board. It never turns the board by itself.
+- **Sensible order.** On each side: surface-mount before through-hole, ICs first, then small to large. Identical parts are grouped and walked in a short path across the board. Pick the other preset or drag groups into your own order.
 - **Flat view.** A top-down view that matches the silkscreen drawing, for when the perspective view is harder to read.
-- **Both sides.** The board turns over for bottom-side parts.
 - **Marking hints.** Shows the code printed on a resistor (`471`, `4700`) and warns when a part is normally unmarked.
 - **Jumper links.** For three-pad solder jumpers with a value such as `0R (pads 2-3)`, the two pads to bridge are highlighted.
 - **Connections.** Lists the nets on each pad, so you can check a joint with a multimeter.
 - **Power-up test.** When the board is built, a Test tab works out a test plan from the board and walks you through it with a multimeter, one block at a time: the supply rails, then each chip's input, enable, feedback, reference and clock points. It shows where the red and black probes go, what voltage to expect, and whether your reading passes. Click any part to see what its pads should read. See [Testing the board](#testing-the-board).
-- **Search and click.** Find any part by reference, value or package, or click it on the 3D board to jump to it.
+- **Find any part.** Type a reference such as `R101` or `C12`, a value or a package, and press Return to go to it. Or click the part on the 3D board.
 - **Notes and flags.** Mark a part as out of stock, needing rework or substituted, and review them all on the Notes tab.
 - **Several boards.** Build a batch from one design. Progress and notes are kept per physical board.
 - **Bench display.** A second window with very large type for a spare monitor.
@@ -86,7 +86,7 @@ With KiCad 8 or later installed, the page shows the board in 3D. The tool looks 
 | Option | Effect |
 |---|---|
 | `-o guide.html` | Where to write the page. The default is `<board>-assembly-guide.html` in the current folder. |
-| `--order top-first` | Soldering order: `smd-first` (default), `top-first`, `bottom-first` or `smallest-first`. |
+| `--order smallest-first` | Order of the parts on each side: `smd-first` (default: ICs first, then smallest to largest) or `smallest-first`. Which side to work on is chosen in the guide. |
 | `--no-3d` | Skip the KiCad export and draw simple boxes. |
 | `--no-fill` | Do not borrow KiCad library models for chip parts that have none. |
 | `--no-open` | Do not open the browser afterwards. |
@@ -97,13 +97,14 @@ It runs on macOS too, and produces the same page as the app's **Export Web Guide
 
 ## KiCad plugin
 
-The same guide is one click away inside KiCad. The plugin adds an **Assembly Guide** button to the PCB editor's toolbar; it asks for the soldering order and where to save the page, then opens the guide in your browser. It works on macOS, Linux and Windows.
+The same guide is one click away inside KiCad. The plugin adds an **Assembly Guide** button to the PCB editor's toolbar; it asks for the order of the parts and where to save the page, then opens the guide in your browser. It works on macOS, Linux and Windows.
 
 To install it:
 
-1. Download `pcb-assembly-guide-kicad-plugin-<version>.zip` from the [latest release](https://github.com/vpkrishnakumar/pcb-assembly-guide/releases/latest). To build it yourself, run `python3 kicad-plugin/package.py`; it is written to `build/`.
-2. In KiCad's main window open **Plugin and Content Manager**, choose **Install from File…** and pick the zip.
-3. Open a board in the PCB editor. The button is on the top toolbar, and under **Tools > External Plugins**.
+1. In KiCad's main window open **Plugin and Content Manager**. On the **Plugins** tab find **PCB Assembly Guide**, press **Install**, then **Apply Pending Changes**. It is listed in KiCad's official repository.
+2. Open a board in the PCB editor. The button is on the top toolbar, and under **Tools > External Plugins**.
+
+To install from a file instead, download `pcb-assembly-guide-kicad-plugin-<version>.zip` from the [latest release](https://github.com/vpkrishnakumar/pcb-assembly-guide/releases/latest) and choose **Install from File…** in the Plugin and Content Manager. To build the file yourself, run `python3 kicad-plugin/package.py`; it is written to `build/`.
 
 The guide is made from the board file as last saved, and the page is the only file the plugin writes. The plugin uses KiCad's older Python plugin interface, which KiCad 10 still supports; it has been tried with KiCad 10 on macOS only so far.
 
@@ -112,6 +113,19 @@ The guide is made from the board file as last saved, and the page is the only fi
 1. Open a `.kicad_pcb` file with the folder button, **File > Open Board…** (⌘O), or by dragging it onto the window. The first load takes a few seconds while KiCad exports the 3D model. Later loads use a cache.
 2. On the **Kit** tab, take the listed quantity of each part and tick each line off. Then choose **Start Assembling**.
 3. On the **Assemble** tab, place the ringed part and press Space. Repeat.
+4. When the panel says **Top side finished**, turn the board over on your bench, then choose **Bottom** in the toolbar. The guide carries on with the bottom-side parts.
+
+### Working on one side
+
+The **Top / Bottom** switch in the toolbar (⌘T) turns the board over. The step list, the progress bar and the keys all follow the side that is up, so Space never takes you to a part on the other side. To start with the bottom side, choose **Bottom** first.
+
+The guide only turns the board for you when you ask for a part by name: a search result on the other side is marked **Top** or **Bottom**, and going to it turns the board to that side.
+
+On each side the surface-mount parts come before the through-hole parts, with a checkpoint between them. If you solder the surface-mount parts of both sides before any through-hole part, turn the board over at that checkpoint.
+
+### Finding a part
+
+Type in the search field above the step list (⌘F): a reference such as `R101` or `C12`, a value such as `10k`, or a package such as `0402`. References are matched first. Press Return to go to the best match, or click any result. Escape clears the search.
 
 ### Keys
 
@@ -120,15 +134,17 @@ The guide is made from the board file as last saved, and the page is the only fi
 | Space, Return, Page Down | Part placed, go to the next |
 | ←, Page Up | Go back one part |
 | → | Skip this part for now |
+| ⌘T | Turn the board over |
+| ⌘F | Find a part |
 | ⌘1 to ⌘5 | Assemble, Kit, Order, Notes, Test |
 | ⇧⌘F | Flat view |
 | ⌘B | Bench display |
 | ⇧⌘E | Export web guide |
 | ⌘O | Open a board |
 
-Drag on the 3D view to orbit, scroll to zoom, and click a part to jump to it. A part that is not on the board yet can be clicked by its footprint.
+Drag on the 3D view to orbit, scroll to zoom, and click a part to jump to it. A part that is not on the board yet can be clicked by its footprint. A click only picks parts on the side that is up.
 
-On the Test tab the same keys step through the checks: Space, Return or Page Down records a pass and moves on, ← goes back, and → skips a check without recording anything. While a part is picked on the board, these keys only go back to the check.
+On the Test tab the same keys step through the checks: Space, Return or Page Down records a pass and moves on, ← goes back, and → skips a check without recording anything. While a part is picked on the board, these keys only go back to the check. There the Top / Bottom switch only turns the view, and the view still goes to whichever side the next probe pad is on.
 
 ### Testing the board
 
@@ -154,7 +170,7 @@ The app reads the board's nets and works out the plan itself:
 
 For each check the 3D board shows where the red probe goes (ringed, tagged **V**) and where the black probe goes (tagged **COM**). The app picks test points first, then through-hole pins, then large pads, and avoids fine-pitch IC pins. The black probe stays on one ground point where it can.
 
-Click any part on the board, or its pads, to pick it. The panel then lists what each of its pads should read: the rail or point the pad is on, the expected voltage, and the result if that check is already done. **Measure Here** opens that check with the red probe moved to the pad you picked, for when the suggested pad is hard to reach. A ground pad offers **Put the Black Probe Here**. Both choices are remembered for that board design, and **Use Suggested Pad** undoes them. Click an empty part of the board, or press **Done**, to go back to the current check.
+Click any part on the board, or its pads, or find it by name in the search field, to pick it. The panel then lists what each of its pads should read: the rail or point the pad is on, the expected voltage, and the result if that check is already done. **Measure Here** opens that check with the red probe moved to the pad you picked, for when the suggested pad is hard to reach. A ground pad offers **Put the Black Probe Here**. Both choices are remembered for that board design, and **Use Suggested Pad** undoes them. Click an empty part of the board, or press **Done**, to go back to the current check.
 
 Type the reading and press Return. It is judged against the expected voltage ±5 % (at least ±0.1 V) and saved for that physical board. A battery, a diode drop and a clock have wider limits of their own. A failed check lists what to look at: the regulator that makes the rail, its input, the parts the rail feeds, or the resistor, diode or capacitor that sets the point.
 
@@ -182,7 +198,7 @@ To print the plan without opening the app:
 |---|---|
 | ![The exported web guide in a desktop browser](docs/screenshots/web-guide.png) | ![The exported web guide at phone width](docs/screenshots/web-guide-phone.png) |
 
-The page has the Assemble and Kit views, search, click-to-jump, flat view and the same keys as the app. Progress is saved in that browser. Notes, batches of several boards, custom ordering, voice control and the power-up test are only in the Mac app.
+The page has the Assemble and Kit views, the Top / Bottom switch, search, click-to-jump, flat view and the same keys as the app; `/` puts the cursor in the search field. Progress is saved in that browser. Notes, batches of several boards, custom ordering, voice control and the power-up test are only in the Mac app.
 
 The file is usually 5 to 15 MB, because the board's 3D model is inside it. The 3D view uses [three.js](https://threejs.org) (MIT), which is bundled into the page.
 
@@ -223,7 +239,7 @@ The binary can render a step without opening a window, which is useful for check
 .build/release/PCBAssemblyGuide --snapshot board.kicad_pcb out.png all --pick-check # a click on every footprint picks its part
 ```
 
-The app itself takes a few options after the board file: `--tab Test` opens on that tab, `--check 7` on that check, `--select U3` with that part picked on the Test tab, and `--bench` opens the bench display as well.
+The app itself takes a few options after the board file: `--tab Test` opens on that tab, `--side bottom` on that side, `--part R5` at that part's step, `--find R1` with that typed in the search field, `--flat` in the flat view, `--check 7` on that check, `--select U3` with that part picked on the Test tab, and `--bench` opens the bench display as well.
 
 ## Known limitations
 
@@ -233,7 +249,8 @@ The app itself takes a few options after the board file: `--tab Test` opens on t
 - IC top markings are not predicted; the app links to the datasheet instead.
 - Voice control is experimental.
 - The Mac app is developed and tested on Apple Silicon with KiCad 10 only.
-- In the web guide a part can only be clicked once it is drawn; the Mac app also takes a click on an empty footprint.
+- In the web guide a part that is not drawn yet is clicked by its body outline; the Mac app also takes a click on its pads.
+- Guides made with version 1.0 had ready-made orders that mixed the two sides. They are gone: the side is chosen while assembling. A board saved with one of them opens with the default order.
 - On Linux and Windows the guide runs in the browser; there is no native window. Notes, batches of boards, drag-to-reorder, voice control and the power-up test are Mac-only.
 - The KiCad plugin makes the web guide; it does not embed the Mac app's window in KiCad. KiCad plans to retire the plugin interface it uses, and the plugin will need porting to the newer one when that happens.
 - The Flatpak and snap KiCad packages are detected but have had little testing.

@@ -62,13 +62,30 @@ class BoardTests(unittest.TestCase):
         self.assertIn("Leave pad 1 empty", jumper["detail"])
         self.assertEqual([round(p["x"], 3) for p in jumper["pads"]], [115.0, 116.0])
 
-    def test_order_is_ics_first_then_small_to_large_then_other_side_then_through_hole(self):
+    def test_order_is_ics_first_then_small_to_large_then_through_hole_one_side_at_a_time(self):
         steps = self.data["steps"]
-        self.assertEqual(steps[0], "U1")
-        self.assertEqual(steps[-1], "J1")
-        self.assertLess(steps.index("R1"), steps.index("C1"))
-        self.assertEqual(abs(steps.index("R1") - steps.index("R2")), 1)
+        # The whole top side, through-hole last, then the bottom side: the guide works on one side at a time.
+        self.assertEqual(steps, ["U1", "R3", "R1", "R2", "D1", "J1", "C1"])
         self.assertEqual(len(steps), len(self.data["gos"]))
+        stages = [self.data["groups"][g]["stage"] for g in self.data["gos"]]
+        self.assertEqual(stages[-2:], ["Top \u00b7 Through-hole", "Bottom \u00b7 SMD"])
+
+    def test_every_top_side_step_comes_before_every_bottom_side_step(self):
+        for preset in guide.PRESETS + guide.RETIRED_PRESETS:
+            _, steps, _ = guide.assembly_plan(self.components, preset)
+            sides = [self.by_ref[ref].is_bottom for ref in steps]
+            self.assertEqual(sides, sorted(sides), preset)
+
+    def test_smallest_first_does_not_move_ics_up(self):
+        _, steps, _ = guide.assembly_plan(self.components, "smallest-first")
+        self.assertLess(steps.index("R3"), steps.index("U1"))
+
+    def test_pins_are_counted_by_name(self):
+        # A pad drawn in several pieces under one name is one pin.
+        self.assertEqual(self.data["parts"]["U1"]["pins"], 8)
+        part = guide.Component()
+        part.pads = [guide.Pad(name, 0, 0, 0.5, 0.5, "GND", "") for name in ("1", "2", "3", "3", "3")]
+        self.assertEqual(part.pin_count, 3)
 
     def test_kit_counts(self):
         row = next(r for r in self.data["kit"] if r["value"] == "10k")

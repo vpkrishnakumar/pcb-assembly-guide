@@ -35,6 +35,7 @@ enum WebExport {
             let center = c.center
             var part: [String: Any] = [
                 "value": c.value, "fp": c.footprint, "kind": c.kindName, "dims": c.dimensions, "pads": c.padCount,
+                "pins": c.pinCount,
                 "bottom": c.isBottom, "tht": c.isTHT, "x": rounded(center.x), "y": rounded(center.y),
                 "rot": c.rotation, "w": rounded(c.width), "d": rounded(c.depth), "reach": rounded(c.reach),
                 "prefix": c.prefix, "qty": quantity[c.value + "|" + c.footprint] ?? 1,

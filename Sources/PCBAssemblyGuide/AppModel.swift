@@ -62,6 +62,9 @@ struct BoardState: Codable {
     var probes: [String: String]?
     /// Where the user chose to put the black probe, as "reference|pad".
     var groundProbe: String?
+    /// Per physical board: true while its bottom side is the one being assembled. A board not listed is on
+    /// its top side. Optional so that state saved before the side could be chosen still loads.
+    var bottomSide: [Int: Bool]?
 }
 
 /// One net of the part picked on the board while testing: which pads it is on and what they should read.
@@ -153,8 +156,14 @@ final class AppModel: ObservableObject {
     @Published private(set) var boardName = ""
     @Published private(set) var plan = AssemblyPlan()
     @Published private(set) var state = BoardState()
-    /// Index into `plan.steps`; equal to the step count when everything is placed.
+    /// Index into `plan.steps`; equal to the step count when nothing is left to place on the side being assembled.
     @Published private(set) var currentIndex = 0
+    /// Which face of the board the 3D view shows. While assembling it is the side being worked on.
+    @Published private(set) var viewBottom = false
+    /// The steps of each side as indices into `plan.steps`: top, then bottom.
+    private var sideSteps: [[Int]] = [[], []]
+    /// The search field, so that Find (⌘F) can put the cursor in it.
+    weak var searchField: NSSearchField?
     @Published private(set) var kitRows: [KitRow] = []
     @Published private(set) var warning: String?
     @Published private(set) var modelSummary = ""
@@ -201,6 +210,8 @@ final class AppModel: ObservableObject {
     private var loadedBoard: LoadedBoard?
     private var benchWindow: NSWindow?
     private var launchOptionsApplied = false
+    /// The part named by `--part` on the command line, until the first board has loaded.
+    private var launchPart: String?
 
     init() {
         // Plain keys step the guide, so a foot pedal or presenter clicker works too. They are handled
@@ -267,6 +278,60 @@ final class AppModel: ObservableObject {
 
     func component(_ ref: String) -> Component? { byRef[ref] }
 
+    // MARK: Sides
+
+    /// The side being assembled. The guide only ever steps through this side's parts.
+    var isBottomSide: Bool {
+        // A board with parts on the bottom only starts there.
+        state.bottomSide?[state.unit] ?? (sideSteps[0].isEmpty && !sideSteps[1].isEmpty)
+    }
+
+    private var activeSteps: [Int] { sideSteps[isBottomSide ? 1 : 0] }
+
+    /// The side the side switch shows: the one being assembled, or while testing the one in view.
+    var shownBottom: Bool { tab == .test ? viewBottom : isBottomSide }
+
+    /// The groups of the side being assembled, in order.
+    var sideGroups: [PartGroup] { plan.groups.filter { $0.stage.isBottom == isBottomSide } }
+
+    func total(bottom: Bool) -> Int { sideSteps[bottom ? 1 : 0].count }
+
+    func remaining(bottom: Bool) -> Int {
+        sideSteps[bottom ? 1 : 0].filter { !placed.contains(plan.steps[$0]) }.count
+    }
+
+    var allPlaced: Bool { plan.steps.allSatisfy(placed.contains) }
+
+    var canGoBack: Bool { activeSteps.contains { $0 < currentIndex } }
+
+    private func firstUnplaced() -> Int {
+        activeSteps.first { !placed.contains(plan.steps[$0]) } ?? plan.steps.count
+    }
+
+    private func storeSide(_ bottom: Bool) {
+        var sides = state.bottomSide ?? [:]
+        sides[state.unit] = bottom
+        state.bottomSide = sides
+    }
+
+    /// Turns the board over. While assembling, the guide then works on that side. Nothing else turns the board
+    /// except going to a part by name: when one side is finished the guide says so and waits.
+    func turn(toBottom bottom: Bool) {
+        guard isReady else { return }
+        if tab == .test {
+            // Testing has no side of its own, so this only turns the view.
+            guard bottom != viewBottom else { return }
+            viewBottom = bottom
+            scene.fitBoard(bottom: bottom)
+            return
+        }
+        guard bottom != isBottomSide else { return }
+        storeSide(bottom)
+        checkpoint = nil
+        currentIndex = firstUnplaced()
+        stepChanged()
+    }
+
     // MARK: Opening boards
 
     func openPanel() {
@@ -312,7 +377,8 @@ final class AppModel: ObservableObject {
         warning = board.warning
 
         let drawn = components.filter(\.hasModel).count + board.filledModels
-        modelSummary = board.model == nil ? "" :
+        // Only worth saying when some parts are drawn as plain boxes.
+        modelSummary = board.model == nil || drawn >= components.count ? "" :
             "\(drawn) of \(components.count) parts have a 3D model"
             + (board.filledModels > 0 ? " (\(board.filledModels) from KiCad's standard library)." : ".")
 
@@ -340,10 +406,16 @@ final class AppModel: ObservableObject {
         phase = .ready
         rebuildPlan(animated: false)
         scene.setFlat(flatView, animated: false)
+        if let ref = launchPart {
+            launchPart = nil
+            if tab == .assemble { jump(toRef: ref) }
+        }
     }
 
     /// `--tab Test` on the command line opens the first board on that tab, `--check 7` on that check,
-    /// `--select U3` with that part picked, and `--bench` with the bench display open.
+    /// `--select U3` with that part picked, `--side bottom` on that side, `--part R5` at that part's step,
+    /// `--find R1` with that typed in the search field, `--flat` in the flat view, and `--bench` with the
+    /// bench display open.
     private func applyLaunchOptions() {
         guard !launchOptionsApplied else { return }
         launchOptionsApplied = true
@@ -355,13 +427,22 @@ final class AppModel: ObservableObject {
            let wanted = Tab.allCases.first(where: { $0.rawValue.caseInsensitiveCompare(name) == .orderedSame }) {
             tab = wanted
         }
+        if let side = value(after: "--side")?.lowercased(), ["top", "bottom"].contains(side) {
+            storeSide(side == "bottom")
+        }
+        if let text = value(after: "--find") { search = text }
+        if arguments.contains("--flat") { flatView = true }
+        launchPart = value(after: "--part")
         if let number = value(after: "--check").flatMap(Int.init), number >= 1, number <= checks.count {
             testIndex = number - 1
             syncTestFields()
         }
         if tab == .test, let ref = value(after: "--select") {
             pick(ref)
-            if let part = selectedPart { scene.focus(on: part, animated: false) }
+            if let part = selectedPart {
+                scene.focus(on: part, animated: false)
+                viewBottom = part.isBottom
+            }
         }
         if arguments.contains("--bench") {
             DispatchQueue.main.async { [weak self] in self?.openBenchDisplay() }
@@ -416,10 +497,10 @@ final class AppModel: ObservableObject {
         advance()
     }
 
-    /// Returns to the previous part and marks it as not placed.
+    /// Returns to the previous part on this side and marks it as not placed.
     func back() {
-        guard isReady, currentIndex > 0 else { return }
-        currentIndex -= 1
+        guard isReady, let previous = activeSteps.last(where: { $0 < currentIndex }) else { return }
+        currentIndex = previous
         state.placed[state.unit].remove(plan.steps[currentIndex])
         checkpoint = nil
         stepChanged()
@@ -427,6 +508,9 @@ final class AppModel: ObservableObject {
 
     func jump(to index: Int) {
         guard index < plan.steps.count else { return }
+        // Going to a part by name is the one time the board is turned for the user: they asked for that part.
+        let bottom = plan.groups[plan.groupOfStep[index]].stage.isBottom
+        if bottom != isBottomSide { storeSide(bottom) }
         currentIndex = index
         checkpoint = nil
         tab = .assemble
@@ -439,7 +523,7 @@ final class AppModel: ObservableObject {
 
     func resetProgress() {
         state.placed[state.unit] = []
-        currentIndex = 0
+        currentIndex = firstUnplaced()
         checkpoint = nil
         stepChanged()
     }
@@ -449,17 +533,26 @@ final class AppModel: ObservableObject {
     }
 
     private func advance() {
-        let count = plan.steps.count
         let previousStage = currentGroup?.stage
-        let order = Array((currentIndex + 1)..<count) + Array(0..<min(currentIndex + 1, count))
-        currentIndex = order.first { !placed.contains(plan.steps[$0]) } ?? count
+        // Only this side's parts come up, wrapping round to any that were skipped. The other side waits
+        // until the user turns the board over.
+        let side = activeSteps
+        let order = side.filter { $0 > currentIndex } + side.filter { $0 <= currentIndex }
+        currentIndex = order.first { !placed.contains(plan.steps[$0]) } ?? plan.steps.count
 
         // Pause for inspection once every part of a stage is on the board.
         checkpoint = nil
         if let previousStage, let next = currentGroup?.stage, next != previousStage {
             let stageDone = plan.groups.filter { $0.stage == previousStage }.allSatisfy { $0.refs.allSatisfy(placed.contains) }
             if stageDone {
-                checkpoint = "\(previousStage.title) is finished. Inspect the joints and check for solder bridges before starting \(next.title)."
+                var text = "\(previousStage.title) is finished. Inspect the joints and check for solder bridges before starting \(next.title)."
+                // Soldering the surface-mount parts of both sides before any through-hole part is a common order.
+                let otherSMD: Stage = isBottomSide ? .topSMD : .bottomSMD
+                let waiting = plan.groups.filter { $0.stage == otherSMD }.flatMap(\.refs).filter { !placed.contains($0) }.count
+                if previousStage == (isBottomSide ? .bottomSMD : .topSMD), waiting > 0 {
+                    text += " To solder the surface-mount parts on the \(isBottomSide ? "top" : "bottom") side first (\(waiting) left), turn the board over now."
+                }
+                checkpoint = text
             }
         }
         stepChanged()
@@ -478,7 +571,11 @@ final class AppModel: ObservableObject {
                 scene.apply(placed: [], current: part, upcoming: [], showAll: true)
             } else if let check = currentCheck {
                 scene.showProbes(red: probe(for: check), black: ground(for: check))
-                if focus { scene.focus(on: probe(for: check), animated: animated) }
+                if focus {
+                    // A probe pad has to be seen to be used, so the view goes to whichever side it is on.
+                    scene.focus(on: probe(for: check), animated: animated)
+                    viewBottom = probe(for: check).isBottom
+                }
             } else {
                 scene.apply(placed: [], current: nil, upcoming: [], showAll: true)
                 if focus { scene.fitBoard(animated: animated) }
@@ -488,12 +585,14 @@ final class AppModel: ObservableObject {
         let current = current
         // Identical parts still to come are shown faintly, so the right reel stays in hand.
         let upcoming = Set(currentGroup?.refs ?? []).subtracting(placed)
-        scene.apply(placed: placed, current: current, upcoming: upcoming, showAll: showAll || current == nil)
+        // A finished side shows what is really on the board; only a finished board shows every part.
+        scene.apply(placed: placed, current: current, upcoming: upcoming, showAll: showAll || allPlaced)
         guard focus else { return }
+        viewBottom = isBottomSide
         if let current {
             scene.focus(on: current, animated: animated)
         } else {
-            scene.fitBoard(animated: animated)
+            scene.fitBoard(bottom: isBottomSide, animated: animated)
         }
     }
 
@@ -501,7 +600,8 @@ final class AppModel: ObservableObject {
 
     private func rebuildPlan(animated: Bool = true) {
         plan = AssemblyPlan(components: components, preset: state.preset, customOrder: state.customOrder)
-        currentIndex = plan.steps.firstIndex { !placed.contains($0) } ?? plan.steps.count
+        sideSteps = [plan.steps(bottom: false), plan.steps(bottom: true)]
+        currentIndex = firstUnplaced()
         save()
         refresh(focus: true, animated: animated)
     }
@@ -512,10 +612,12 @@ final class AppModel: ObservableObject {
         rebuildPlan()
     }
 
-    func moveGroups(from source: IndexSet, to destination: Int) {
-        var keys = plan.groups.map(\.key)
-        keys.move(fromOffsets: source, toOffset: destination)
-        state.customOrder = keys
+    /// Moves groups within one side's list; `source` and `destination` count within that side.
+    func moveGroups(bottom: Bool, from source: IndexSet, to destination: Int) {
+        var top = plan.groups.filter { !$0.stage.isBottom }.map(\.key)
+        var under = plan.groups.filter { $0.stage.isBottom }.map(\.key)
+        if bottom { under.move(fromOffsets: source, toOffset: destination) } else { top.move(fromOffsets: source, toOffset: destination) }
+        state.customOrder = top + under
         rebuildPlan()
     }
 
@@ -549,6 +651,7 @@ final class AppModel: ObservableObject {
         state.unitCount -= 1
         state.placed.removeLast()
         state.notes.removeLast()
+        state.bottomSide?[state.unitCount] = nil
         if let results = state.results, results.count > state.unitCount { state.results?.removeLast() }
         selectUnit(min(state.unit, state.unitCount - 1))
     }
@@ -720,11 +823,65 @@ final class AppModel: ObservableObject {
     }
 
     func showProbePoint() {
-        if let check = currentCheck { scene.focus(on: probe(for: check)) }
+        guard let check = currentCheck else { return }
+        scene.focus(on: probe(for: check))
+        viewBottom = probe(for: check).isBottom
     }
 
     func showGroundPoint() {
-        if let check = currentCheck { scene.focus(on: ground(for: check)) }
+        guard let check = currentCheck else { return }
+        scene.focus(on: ground(for: check))
+        viewBottom = ground(for: check).isBottom
+    }
+
+    // MARK: Finding parts by name
+
+    /// Parts that match what is typed in the search field, best first: the reference itself, then references
+    /// that start with it, then references that contain it, then a value, package or part number that does.
+    var searchMatches: [Component] {
+        let query = search.trimmingCharacters(in: .whitespaces)
+        guard !query.isEmpty else { return [] }
+        // A part number only counts once enough of it is typed. Supplier numbers such as C15849 would
+        // otherwise turn up for every search that starts like a capacitor's reference.
+        let byNumber = query.count >= 4
+        func rank(_ part: Component) -> Int? {
+            if part.ref.caseInsensitiveCompare(query) == .orderedSame { return 0 }
+            if part.ref.range(of: query, options: [.caseInsensitive, .anchored]) != nil { return 1 }
+            if part.ref.localizedCaseInsensitiveContains(query) { return 2 }
+            let words = [part.value, part.sizeLabel ?? "", part.footprint, byNumber ? part.partNumber ?? "" : ""]
+            return words.contains { $0.localizedCaseInsensitiveContains(query) } ? 3 : nil
+        }
+        var found: [(part: Component, rank: Int)] = []
+        for part in components {
+            if let rank = rank(part) { found.append((part, rank)) }
+        }
+        found.sort { a, b in
+            if a.rank != b.rank { return a.rank < b.rank }
+            return a.part.ref.compare(b.part.ref, options: .numeric) == .orderedAscending
+        }
+        return found.map(\.part)
+    }
+
+    /// Shows a part found by name: its step while assembling, what its pads should read while testing.
+    /// The board is turned to the part's side, because the user asked for that part.
+    func show(_ ref: String) {
+        guard isReady, let part = byRef[ref] else { return }
+        if tab == .test {
+            pick(ref)
+            scene.focus(on: part)
+            viewBottom = part.isBottom
+        } else {
+            jump(toRef: ref)
+        }
+    }
+
+    /// Return in the search field goes to the best match.
+    func submitSearch() {
+        if let best = searchMatches.first { show(best.ref) }
+    }
+
+    func focusSearch() {
+        if let field = searchField { field.window?.makeFirstResponder(field) }
     }
 
     // MARK: Picking parts on the board
@@ -733,7 +890,9 @@ final class AppModel: ObservableObject {
     /// so the panel can show what each of its pads should read; a click on nothing puts the check back.
     func pick(_ ref: String?) {
         guard tab == .test else {
-            if let ref { jump(toRef: ref) }
+            // A click never turns the board over. Parts on the other side are reached with the side switch
+            // or by name; a plated hole seen from this side belongs to a part that sits on the other.
+            if let ref, let part = byRef[ref], part.isBottom == isBottomSide { jump(toRef: ref) }
             return
         }
         let wanted = ref.flatMap { byRef[$0] == nil ? nil : $0 }
